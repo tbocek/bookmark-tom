@@ -30,6 +30,19 @@ Then, click on "Load Temporary Add-on..." and select the ```manifest.json``` fil
    * Click "Reload".
    * To view logs, click "Inspect". A new window will open where you can see the console logs.
 
+The repository ships a devcontainer (```.devcontainer/```) with nodejs, npm, yarn and jq installed. Dependencies are installed with:
+
+```
+yarn install
+```
+
+The available scripts are:
+```
+npm run test    # unit tests (mocha)
+npm run lint    # web-ext lint on src/
+npm run build   # packages src/ into web-ext-artifacts/
+```
+
 ## Extension/Addon Setup
 To make this extension/addon work, setup your webdav settings as shown in this screen:
 
