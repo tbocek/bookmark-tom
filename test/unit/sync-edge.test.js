@@ -9,8 +9,7 @@ const calcSyncChanges = moduleExports.calcSyncChanges;
 const createTombstone = moduleExports.createTombstone;
 
 /**
- * Edge cases around the move detection in mergeStates (findMovedCopy /
- * resolvePlacement / relocatePlaced).
+ * Edge cases around the move detection in mergeStates (mergeSide's "moved").
  *
  * Move detection infers a move from "this side has the same title+url under a
  * different path and recorded no tombstone". Every scenario below checks that

@@ -12,7 +12,8 @@ global.calcSyncChanges = syncMod.calcSyncChanges;
 global.createTombstone = syncMod.createTombstone;
 global.bookmarkKey = syncMod.bookmarkKey;
 global.pathStartsWith = syncMod.pathStartsWith;
-global.bookmarksEqual = syncMod.bookmarksEqual;
+global.folderKey = syncMod.folderKey;
+global.foldersHolding = syncMod.foldersHolding;
 global.getActive = syncMod.getActive;
 global.getTombstones = syncMod.getTombstones;
 global.isTombstone = syncMod.isTombstone;
@@ -74,6 +75,7 @@ const {
   needsConfirmation,
   runExclusive,
   handleForcePushLocal,
+  handleClearTombstones,
   handleSync,
   applySync,
   syncAllBookmarks,
@@ -96,8 +98,6 @@ describe("Background Module", () => {
     browser.bookmarks.search.reset();
     browser.bookmarks.create.reset();
     browser.bookmarks.remove.reset();
-    browser.bookmarks.removeTree.reset();
-    browser.bookmarks.update.reset();
     browser.bookmarks.move.reset();
     browser.storage.local.get.reset();
     browser.storage.local.set.reset();
@@ -106,8 +106,6 @@ describe("Background Module", () => {
     // Default resolves
     browser.bookmarks.create.resolves({ id: "new1" });
     browser.bookmarks.remove.resolves();
-    browser.bookmarks.removeTree.resolves();
-    browser.bookmarks.update.resolves();
     browser.bookmarks.move.resolves();
     browser.storage.local.get.resolves({});
     browser.storage.local.set.resolves();
@@ -158,8 +156,7 @@ describe("Background Module", () => {
   // ============================================
 
   describe("keptTombstones()", () => {
-    const shouldKeepTombstone = (tombstone, active) =>
-      keptTombstones(active, [tombstone]).length === 1;
+    const keeps = (tombstone, active) => keptTombstones(active, [tombstone]).length === 1;
 
     it("keeps one tombstone per bookmark: the first, with its date", () => {
       const tombstone = (deletedAt) => ({ title: "X", url: "http://x.com", path: ["Toolbar"], deleted: true, deletedAt });
@@ -180,7 +177,7 @@ describe("Background Module", () => {
         { title: "X", url: "http://x.com", path: ["Toolbar", "F"], index: 0 },
       ];
       // Folder has content -> should NOT keep tombstone
-      expect(shouldKeepTombstone(tombstone, activeBookmarks)).to.be.false;
+      expect(keeps(tombstone, activeBookmarks)).to.be.false;
     });
 
     it("keeps folder tombstone when folder has no content", () => {
@@ -193,7 +190,7 @@ describe("Background Module", () => {
       const activeBookmarks = [
         { title: "X", url: "http://x.com", path: ["Other"], index: 0 },
       ];
-      expect(shouldKeepTombstone(tombstone, activeBookmarks)).to.be.true;
+      expect(keeps(tombstone, activeBookmarks)).to.be.true;
     });
 
     it("removes bookmark tombstone when revived (3-of-3 match)", () => {
@@ -208,7 +205,7 @@ describe("Background Module", () => {
       const activeBookmarks = [
         { title: "X", url: "http://x.com", path: ["Toolbar"], index: 0 },
       ];
-      expect(shouldKeepTombstone(tombstone, activeBookmarks)).to.be.false;
+      expect(keeps(tombstone, activeBookmarks)).to.be.false;
     });
 
     it("keeps bookmark tombstone when not revived", () => {
@@ -223,11 +220,11 @@ describe("Background Module", () => {
       const activeBookmarks = [
         { title: "Y", url: "http://y.com", path: ["Toolbar"], index: 0 },
       ];
-      expect(shouldKeepTombstone(tombstone, activeBookmarks)).to.be.true;
+      expect(keeps(tombstone, activeBookmarks)).to.be.true;
     });
 
     it("removes bookmark tombstone when revived with different index", () => {
-      // bookmarksEqual uses 3-of-3 (ignores index), so different index = still revived
+      // A bookmark is its title, url and folder, not its position
       const tombstone = {
         title: "X",
         url: "http://x.com",
@@ -239,7 +236,7 @@ describe("Background Module", () => {
       const activeBookmarks = [
         { title: "X", url: "http://x.com", path: ["Toolbar"], index: 5 },
       ];
-      expect(shouldKeepTombstone(tombstone, activeBookmarks)).to.be.false;
+      expect(keeps(tombstone, activeBookmarks)).to.be.false;
     });
 
     it("removes folder tombstone when content is deeply nested", () => {
@@ -257,7 +254,7 @@ describe("Background Module", () => {
           index: 0,
         },
       ];
-      expect(shouldKeepTombstone(tombstone, activeBookmarks)).to.be.false;
+      expect(keeps(tombstone, activeBookmarks)).to.be.false;
     });
 
     it("keeps empty folder tombstone (no content, not revived as folder)", () => {
@@ -268,7 +265,7 @@ describe("Background Module", () => {
         deletedAt: Date.now(),
       };
       const activeBookmarks = [];
-      expect(shouldKeepTombstone(tombstone, activeBookmarks)).to.be.true;
+      expect(keeps(tombstone, activeBookmarks)).to.be.true;
     });
   });
 
@@ -624,6 +621,49 @@ describe("Background Module", () => {
     });
   });
 
+  describe("handleClearTombstones()", () => {
+    const config = { url: "http://dav/bm.json", username: "u", password: "p" };
+    const day = 24 * 60 * 60 * 1000;
+    const tomb = (title, daysAgo) => ({
+      title,
+      url: `http://${title}.com`,
+      path: ["Toolbar"],
+      deleted: true,
+      deletedAt: Date.now() - daysAgo * day,
+    });
+    const x = { title: "X", url: "http://x.com", path: ["Toolbar"], index: 0 };
+    const puts = () => global.fetch.getCalls().filter((c) => c.args[1] && c.args[1].method === "PUT");
+    const serve = (remote) =>
+      global.fetch.callsFake(async (url, opts) =>
+        opts && opts.method === "PUT"
+          ? { ok: true, status: 201 }
+          : { status: 200, ok: true, text: async () => JSON.stringify(remote) },
+      );
+
+    it("removes the tombstones older than the given days, on WebDAV and here", async () => {
+      serve([x, tomb("Old", 40), tomb("New", 2)]);
+      browser.storage.local.get.resolves({ tombstones: [tomb("Old", 40), tomb("Mine", 1)] });
+
+      const result = await handleClearTombstones(config, 30);
+
+      expect(result).to.include({ success: true, clearedRemote: 1, clearedLocal: 1 });
+      expect(JSON.parse(puts()[0].args[1].body).map((e) => e.title)).to.deep.equal(["X", "New"]);
+      const saved = browser.storage.local.set.getCalls().filter((c) => "tombstones" in c.args[0]);
+      expect(saved.pop().args[0].tombstones.map((t) => t.title)).to.deep.equal(["Mine"]);
+    });
+
+    it("writes nothing when no tombstone is old enough", async () => {
+      serve([x, tomb("New", 2)]);
+      browser.storage.local.get.resolves({ tombstones: [tomb("Mine", 1)] });
+
+      const result = await handleClearTombstones(config, 30);
+
+      expect(result).to.include({ success: true, clearedRemote: 0, clearedLocal: 0 });
+      expect(puts()).to.be.empty;
+      expect(browser.storage.local.set.getCalls().filter((c) => "tombstones" in c.args[0])).to.be.empty;
+    });
+  });
+
   describe("handleForcePushLocal()", () => {
     const config = { url: "http://dav/bm.json", username: "u", password: "p" };
     // Local tree: Toolbar > X
@@ -831,6 +871,7 @@ describe("Background Module", () => {
         },
         remoteChanges: noChanges,
         remoteBookmarks: staleRemote,
+        pendingNewState: staleRemote,
       });
       serveReads(snapshot);
 
@@ -843,7 +884,7 @@ describe("Background Module", () => {
     });
 
     it("Proceed writes to WebDAV when the remote is unchanged", async () => {
-      await displayConfirmationPage({ localChanges: noChanges, remoteChanges: noChanges, remoteBookmarks: snapshot });
+      await displayConfirmationPage({ localChanges: noChanges, remoteChanges: noChanges, remoteBookmarks: snapshot, pendingNewState: snapshot });
       serveReads(snapshot);
 
       await handleSync(config);
@@ -1466,6 +1507,10 @@ describe("Background Module", () => {
 
       expect(browser.bookmarks.create.calledOnce, "Z not added after the change").to.be.true;
       expect(putCalls(), "nothing written").to.be.empty;
+      // The baseline records Y, which arrived, and not Z, which did not: in it,
+      // Z would look like a bookmark removed here, and its removal be pushed
+      const baselines = browser.storage.local.set.getCalls().filter((c) => "lastSyncedState" in c.args[0]);
+      expect(baselines.pop().args[0].lastSyncedState.map((b) => b.title)).to.deep.equal(["", "Toolbar", "X", "Y"]);
     });
 
     it("a change before the local apply stops the sync before it touches anything", async () => {
@@ -1713,7 +1758,6 @@ describe("Background Module", () => {
       try {
         await applySync(config, {
           localChanges: none,
-          remoteChanges: none,
           remoteBookmarks: base,
           pendingNewState: [...base, v],
         });
@@ -1794,7 +1838,7 @@ describe("Background Module", () => {
     });
 
     const showPage = () =>
-      displayConfirmationPage({ localChanges: noChanges, remoteChanges: noChanges, remoteBookmarks: snapshot });
+      displayConfirmationPage({ localChanges: noChanges, remoteChanges: noChanges, remoteBookmarks: snapshot, pendingNewState: snapshot });
 
     it("applies only the changes its page shows: a page with older ones is reloaded", async () => {
       const onMessage = browser.runtime.onMessage.addListener.lastCall.args[0];
@@ -1814,6 +1858,21 @@ describe("Background Module", () => {
       const applied = await onMessage({ action: "Sync", id: current.id }, { tab: { id: 7 } });
       expect(applied.success).to.be.true;
       expect(putCalls()).to.have.lengthOf(1);
+    });
+
+    it("a sync that finds nothing to do closes the page, without switching tabs", async () => {
+      const onMessage = browser.runtime.onMessage.addListener.lastCall.args[0];
+      browser.tabs.query.callsFake(async (q) => (q.url ? [] : [{ id: 7 }]));
+      browser.tabs.get.withArgs(1).resolves({ id: 1, url: "mockedURL" });
+      await showPage();
+      browser.tabs.remove.resetHistory();
+      browser.tabs.update.resetHistory();
+
+      await syncAllBookmarks(config.url, config.username, config.password, true);
+
+      expect(browser.tabs.remove.calledWith(1), "page closed").to.be.true;
+      expect(browser.tabs.update.called, "stays on the tab the user is on").to.be.false;
+      expect(await onMessage({ command: "getConfirmationData" }, {})).to.equal(null);
     });
 
     it("a double click applies the changes once", async () => {
@@ -1837,6 +1896,7 @@ describe("Background Module", () => {
         },
         remoteChanges: noChanges,
         remoteBookmarks: snapshot,
+        pendingNewState: snapshot,
       });
       browser.bookmarks.create.rejects(new Error("parentGuid must be a folder"));
 

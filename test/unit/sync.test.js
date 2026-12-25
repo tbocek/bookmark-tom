@@ -2045,6 +2045,15 @@ describe("3-State Sync Algorithm", () => {
       expect(order(result.newState)).to.equal("cab");
     });
 
+    it("a bookmark WebDAV deleted still shows which one moved here", () => {
+      // Here b went to the end, past d; WebDAV deleted d and moved c up.
+      // Without d, b would look kept and c moved, and c's move be lost.
+      const remote = [...folder("cab"), createTombstone(folder("abcd")[3])];
+      const result = merge("abcd", folder("acdb"), remote);
+
+      expect(order(result.newState)).to.equal("cab");
+    });
+
     it("an addition here lands after the bookmark it follows here, in WebDAV's order", () => {
       // WebDAV reversed the folder; here y was put after b
       const result = merge("abcde", folder("abycde"), folder("edcba"));

@@ -5,7 +5,7 @@
  * - create/move without an index append; with one they insert there
  * - a move within the same folder puts the item at that final index
  *   (counted after taking it out of its old place)
- * - remove() refuses a folder that is not empty; removeTree() takes it all
+ * - remove() refuses a folder that is not empty
  * - separators have type "separator", url "data:" and no title
  *
  * No events are sent.
@@ -147,18 +147,6 @@ export function fakeBookmarks(content = {}) {
       }
       detach(node);
       forget(node);
-    },
-    removeTree: async (id) => {
-      refuse("removeTree", [id]);
-      const node = nodeOf(id);
-      detach(node);
-      forget(node);
-    },
-    update: async (id, changes) => {
-      const node = nodeOf(id);
-      if (changes.title !== undefined) node.title = changes.title;
-      if (changes.url !== undefined) node.url = changes.url;
-      return view(node, false);
     },
   };
 

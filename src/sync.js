@@ -1,21 +1,20 @@
 /**
- * Bookmark Sync Algorithm - 3-State Design with 3-of-3 Matching
+ * The 3-way merge of the bookmarks.
  *
  * States:
  * - oldRemoteState: the baseline, the bookmarks as this browser and WebDAV
  *   agreed on them at the last successful sync (no tombstones)
- * - currentLocalState: Current local bookmarks (includes tombstones)
- * - currentRemoteState: Fresh remote state fetched at sync time (includes tombstones)
+ * - currentLocalState: the bookmarks here, plus the tombstones of what was
+ *   deleted here since
+ * - currentRemoteState: the file on WebDAV, bookmarks and tombstones
  *
- * Internal Logic (3-of-3 matching - ignores index):
- * - Two bookmarks are the "same" if title, url, and path match (index ignored)
- * - This allows index shifts (reordering) to not create "new" bookmarks
- * - Second copies (same title, url, path) are left out when the bookmarks are
- *   read (retrieveLocalBookmarks)
+ * A bookmark is its title, url and folder (bookmarkKey), not its position: a
+ * reorder changes no bookmark. Second copies are left out when the bookmarks
+ * are read (retrieveLocalBookmarks).
  *
- * Sync Flow:
+ * Sync flow (calcSyncChanges):
  * 1. Merge: what each side kept, deleted, moved or added (mergeStates)
- * 2. Protect folders that have content from deletion
+ * 2. Keep deleted folders that still hold something
  * 3. Merge the order of each folder (orderFolders)
  * 4. Diff to get localChanges and remoteChanges
  */
@@ -37,17 +36,6 @@ function arraysEqual(a, b) {
  */
 function bookmarkKey(bm) {
   return JSON.stringify([bm.title, bm.path || [], bm.url || ""]);
-}
-
-/**
- * Check if two bookmarks match (3-of-3: title, url, path - ignores index)
- */
-function bookmarksEqual(a, b) {
-  return (
-    a.title === b.title &&
-    (a.url || "") === (b.url || "") &&
-    arraysEqual(a.path, b.path)
-  );
 }
 
 function isTombstone(bm) {
@@ -189,38 +177,30 @@ function normalizeStoredState(state, translatedToSync) {
 
 /**
  * The baseline after a sync changed the bookmarks here but could not save
- * what it wrote (the write failed or did not happen). What it pulled is on
- * both sides now; left out of the baseline, a deletion of it on another
- * machine would look like an addition here and be pushed back. Local changes
- * not written yet stay out, and so does what failed: the next sync tries it
- * again. Positions stay as they were: the sync may have stopped before it put
- * the folders in order, and a baseline with the new order would make the old
- * one here look like a change to push. The next sync applies the order again.
+ * what it wrote (the write failed or did not happen, or the sync stopped).
+ * The changes it made here bring this browser to what WebDAV has; left out
+ * of the baseline, a deletion of what it pulled on another machine would
+ * look like an addition here and be pushed back. What failed or was not
+ * reached, and the local changes not written yet, stay out: the next sync
+ * deals with them. Positions stay as they were: the folders may not be in
+ * the new order yet, and a baseline with it would make the old one here look
+ * like a change to push. The next sync applies the order again.
  *
  * @param {Array} baseline - The baseline the changes were computed from
- * @param {Object} localChanges - The changes the sync made here
- * @param {Array} snapshot - The bookmarks here afterwards
- * @param {Array} failures - The changes Firefox refused ({ title, url, path })
+ * @param {Object} done - The changes made here, { deletions, insertions }
+ *   (see modifyLocalBookmarks)
  * @returns {Array}
  */
-function baselineAfterApply(baseline, localChanges, snapshot, failures) {
-  const failed = new Set(failures.map(bookmarkKey));
-  const present = new Set(snapshot.map(bookmarkKey));
-  // A deletion that did not happen (refused, or its folder was kept) stays
-  const gone = new Set(
-    (localChanges.deletions || [])
-      .map(bookmarkKey)
-      .filter((key) => !present.has(key)),
-  );
+function baselineAfterApply(baseline, done) {
+  const gone = new Set(done.deletions.map(bookmarkKey));
   const result = baseline.filter((entry) => !gone.has(bookmarkKey(entry)));
-  const put = (entry) => {
+  const present = new Set(result.map(bookmarkKey));
+  for (const entry of done.insertions) {
     const key = bookmarkKey(entry);
-    if (failed.has(key)) return;
-    const at = result.findIndex((b) => bookmarkKey(b) === key);
-    if (at === -1) result.push(entry);
-    else result[at] = entry;
-  };
-  for (const insertion of localChanges.insertions || []) put(insertion);
+    if (present.has(key)) continue;
+    present.add(key);
+    result.push(entry);
+  }
   return result;
 }
 
@@ -235,52 +215,25 @@ function pathStartsWith(path, folderPath) {
 // ============================================
 
 /**
- * Calculate changes needed to go from `current` to `target`
- * Uses 3-of-3 matching for identity, detects index changes as updates
+ * The changes from `current` to `target`. A bookmark at another position is
+ * an update of its index; one moved or renamed is a deletion and an insertion.
  */
 function diffStates(current, target) {
+  const before = byKey(current);
+  const after = byKey(target);
   const insertions = [];
-  const deletions = [];
   const updates = [];
-
-  const currentActive = getActive(current);
-  const targetActive = getActive(target);
-
-  const currentKeys = new Set(currentActive.map(bookmarkKey));
-  const targetKeys = new Set(targetActive.map(bookmarkKey));
-
-  // Build a map of current bookmarks by key for quick lookup
-  const currentByKey = new Map();
-  for (const curr of currentActive) {
-    currentByKey.set(bookmarkKey(curr), curr);
-  }
-
-  // Items in target but not in current -> insertions
-  // Items in both but with different index -> updates
-  for (const tgt of targetActive) {
-    const key = bookmarkKey(tgt);
-    if (!currentKeys.has(key)) {
-      insertions.push(tgt);
-    } else {
-      // Check if index differs
-      const curr = currentByKey.get(key);
-      if (curr.index !== tgt.index) {
-        updates.push({
-          oldBookmark: curr,
-          newBookmark: tgt,
-          changedAttribute: "index",
-        });
-      }
+  for (const [key, entry] of after) {
+    const old = before.get(key);
+    if (!old) {
+      insertions.push(entry);
+    } else if (old.index !== entry.index) {
+      updates.push({ oldBookmark: old, newBookmark: entry, changedAttribute: "index" });
     }
   }
-
-  // Items in current but not in target -> deletions
-  for (const curr of currentActive) {
-    if (!targetKeys.has(bookmarkKey(curr))) {
-      deletions.push(curr);
-    }
-  }
-
+  const deletions = [...before]
+    .filter(([key]) => !after.has(key))
+    .map(([, entry]) => entry);
   return { insertions, deletions, updates };
 }
 
@@ -420,9 +373,10 @@ function movedKeys(before, after) {
  * Number the entries of each folder of `newState` in the merged order
  * (0, 1, ...). WebDAV's order is the start: it holds the other machines'
  * moves. What this browser moved or added, or has that WebDAV lacks, goes
- * right after the entry it follows here, or to the end if it comes after
- * everything else here (a bookmark added at the end stays at the end); a move
- * here wins over one there. The root folders keep their fixed positions.
+ * right after the entry it follows here, or to the end if it comes after the
+ * last entry here that keeps its place (a bookmark added at the end stays at
+ * the end); a move here wins over one there. The root folders keep their
+ * fixed positions.
  *
  * @returns {Array} newState with the indexes set (entries copied if changed)
  */
@@ -441,7 +395,9 @@ function orderFolders(newState, oldState, localState, remoteState) {
     const before = baselineOrders.get(folder) || [];
     const wasThere = new Set(before);
     const inThere = new Set(there);
-    const moved = movedKeys(before, here);
+    // On all of this browser's order: what WebDAV deleted can be what shows
+    // which bookmark moved here
+    const moved = movedKeys(before, localOrders.get(folder) || []);
     const placedHere = new Set(
       here.filter((key) => moved.has(key) || !wasThere.has(key) || !inThere.has(key)),
     );
@@ -474,52 +430,40 @@ function orderFolders(newState, oldState, localState, remoteState) {
 }
 
 // ============================================
-// FOLDER PROTECTION
+// FOLDERS THAT HOLD SOMETHING
 // ============================================
 
-/**
- * Check if a folder has any content in the given bookmark list
- * @param {Object} folder - The folder bookmark (no url)
- * @param {Array} bookmarks - List of bookmarks to check
- * @returns {boolean} true if folder has content
- */
-function folderHasContent(folder, bookmarks) {
-  const folderPath = [...folder.path, folder.title];
-  return bookmarks.some((bm) => {
-    if (isTombstone(bm)) return false;
-    return pathStartsWith(bm.path, folderPath);
-  });
+/** The path of the folder an entry (a folder) is, as JSON. */
+function folderKey(folder) {
+  return JSON.stringify([...(folder.path || []), folder.title]);
+}
+
+/** The folders (see folderKey) that hold an active entry of `state`. */
+function foldersHolding(state) {
+  const holding = new Set();
+  for (const entry of getActive(state)) {
+    const path = entry.path || [];
+    for (let i = 1; i <= path.length; i++) {
+      holding.add(JSON.stringify(path.slice(0, i)));
+    }
+  }
+  return holding;
 }
 
 /**
- * Remove folder tombstones from newState if the folder has content
- * This prevents deleting folders that contain new bookmarks
+ * Turn the tombstone of a folder that still holds something back into the
+ * folder: a bookmark added to it on one side keeps it from being deleted.
  *
  * @param {Array} newState - The merged state
- * @returns {Array} newState with protected folders converted back to active
+ * @returns {Array}
  */
 function protectFoldersWithContent(newState) {
-  const activeBookmarks = getActive(newState);
-  const result = [];
-
-  for (const item of newState) {
-    // If it's a folder tombstone, check if folder has content
-    if (isTombstone(item) && isFolder(item)) {
-      if (folderHasContent(item, activeBookmarks)) {
-        // Convert tombstone back to active folder
-        result.push({
-          title: item.title,
-          path: item.path,
-          index: item.index,
-          // No url (it's a folder), no deleted flag
-        });
-        continue;
-      }
-    }
-    result.push(item);
-  }
-
-  return result;
+  const holding = foldersHolding(newState);
+  return newState.map((item) =>
+    isTombstone(item) && isFolder(item) && holding.has(folderKey(item))
+      ? { title: item.title, path: item.path, index: item.index }
+      : item,
+  );
 }
 
 // ============================================
@@ -527,40 +471,25 @@ function protectFoldersWithContent(newState) {
 // ============================================
 
 /**
- * Calculate sync changes based on 3 states
+ * The merged state, and the changes that bring this browser (localChanges)
+ * and WebDAV (remoteChanges) to it.
  */
-function calcSyncChanges(
-  oldRemoteState,
-  currentLocalState,
-  currentRemoteState,
-) {
-  // Step 1: Merge to get newState
-  let { newState } = mergeStates(
-    oldRemoteState || [],
-    currentLocalState || [],
-    currentRemoteState || [],
+function calcSyncChanges(oldRemoteState, currentLocalState, currentRemoteState) {
+  const baseline = oldRemoteState || [];
+  const local = currentLocalState || [];
+  const remote = currentRemoteState || [];
+
+  const { newState: merged } = mergeStates(baseline, local, remote);
+  const newState = orderFolders(
+    protectFoldersWithContent(merged),
+    baseline,
+    local,
+    remote,
   );
-
-  // Step 2: Protect folders that have content from deletion
-  newState = protectFoldersWithContent(newState);
-
-  // Step 3: The merged order of each folder
-  newState = orderFolders(
-    newState,
-    oldRemoteState || [],
-    currentLocalState || [],
-    currentRemoteState || [],
-  );
-
-  // Step 4: Diff currentLocalState vs newState -> localChanges
-  const localChanges = diffStates(currentLocalState || [], newState);
-
-  // Step 5: Diff currentRemoteState vs newState -> remoteChanges
-  const remoteChanges = diffStates(currentRemoteState || [], newState);
 
   return {
-    localChanges,
-    remoteChanges,
+    localChanges: diffStates(local, newState),
+    remoteChanges: diffStates(remote, newState),
     newState,
   };
 }
@@ -577,10 +506,10 @@ function calcSyncChanges(
   movedKeys,
   orderFolders,
   protectFoldersWithContent,
-  folderHasContent,
+  folderKey,
+  foldersHolding,
   arraysEqual,
   bookmarkKey,
-  bookmarksEqual,
   isTombstone,
   isFolder,
   getActive,

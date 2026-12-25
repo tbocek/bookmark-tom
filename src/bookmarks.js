@@ -415,7 +415,7 @@ async function getBookmarkPath(parentId) {
  * read, so machines with different separators agree on positions. Root
  * folders get their fixed positions (rootFolderIndex).
  */
-async function retrieveLocalBookmarks(bookmarks, parentPathArray = []) {
+function retrieveLocalBookmarks(bookmarks) {
   const results = [];
   // Per path: the keys read there; their number is the next index
   const readAt = new Map();
@@ -450,7 +450,7 @@ async function retrieveLocalBookmarks(bookmarks, parentPathArray = []) {
     }
   };
 
-  walk(bookmarks, parentPathArray);
+  walk(bookmarks, []);
   return results;
 }
 
@@ -609,15 +609,6 @@ function applyFailure(action, bookmark, error) {
   };
 }
 
-/** Is `bookmark` (of a sync state) one of Firefox's root folders? */
-function isRootFolder(bookmark) {
-  return (
-    !bookmark.url &&
-    (bookmark.path || []).length === 0 &&
-    Boolean(rootFolderId(bookmark.title))
-  );
-}
-
 /**
  * Create `item` (a bookmark or folder of a sync state) at its path unless it
  * is already there.
@@ -735,14 +726,25 @@ async function moveBookmark(move, knownId, folders) {
  *   other steps
  * @param {Function} [options.interrupted] - True once the user changed
  *   bookmarks: stop, so that nothing undoes their change
+ * @param {Object} [options.done] - Filled with the changes that were made, or
+ *   were so already: { deletions, insertions }. Not in it: what failed, and
+ *   what a stop left out.
  * @returns {Promise<Array>} the changes that failed (see applyFailure)
  */
 async function modifyLocalBookmarks(
   delBookmarks,
   insBookmarks,
-  { folders = createFolderIndex(), interrupted = () => false } = {},
+  {
+    folders = createFolderIndex(),
+    interrupted = () => false,
+    done = { deletions: [], insertions: [] },
+  } = {},
 ) {
   const failures = [];
+  const made = (deletion, insertion) => {
+    if (deletion) done.deletions.push(deletion);
+    if (insertion) done.insertions.push(insertion);
+  };
   const paired = pairMoves(delBookmarks, insBookmarks);
   const { moves } = paired;
   delBookmarks = paired.deletions;
@@ -770,6 +772,7 @@ async function modifyLocalBookmarks(
         const parentId = await folders.ensure(move.to.path);
         await ownBookmarks.move(id, { parentId });
         evacuatedIds.set(move, id);
+        made(move.from, move.to);
       }
     } catch (error) {
       // The move below creates the bookmark at its target if it is gone by
@@ -804,7 +807,8 @@ async function modifyLocalBookmarks(
         const folderPath = [...delBookmark.path, delBookmark.title];
         const id = await folders.find(folderPath);
         if (!id) {
-          console.warn("folder not found", delBookmark);
+          // Already gone
+          made(delBookmark);
           continue;
         }
         // Its synced contents went before it. What is left would go with it
@@ -816,6 +820,7 @@ async function modifyLocalBookmarks(
         }
         await removeEmptyFolder(id);
         await folders.forget(folderPath);
+        made(delBookmark);
         continue;
       }
 
@@ -825,14 +830,11 @@ async function modifyLocalBookmarks(
         delBookmark.title,
         delBookmark.path,
       );
-      if (ids.length === 0) {
-        // Already gone
-        console.warn("bookmark not found", delBookmark);
-        continue;
-      }
+      // None: already gone
       for (const id of ids) {
         await ownBookmarks.remove(id);
       }
+      made(delBookmark);
     } catch (error) {
       console.error("Error deleting bookmark:", delBookmark, error);
       failures.push(applyFailure("delete", delBookmark, error));
@@ -852,10 +854,10 @@ async function modifyLocalBookmarks(
     try {
       // A move whose bookmark is gone (e.g. its folder was removed) is
       // created at the target instead
-      if (move && (await moveBookmark(move, evacuatedIds.get(move), folders))) {
-        continue;
+      if (!move || !(await moveBookmark(move, evacuatedIds.get(move), folders))) {
+        await ensureLocalBookmark(insBookmark, folders);
       }
-      await ensureLocalBookmark(insBookmark, folders);
+      made(move?.from, insBookmark);
     } catch (error) {
       console.error("Error adding or moving bookmark:", insBookmark, error);
       failures.push(applyFailure(move ? "move" : "add", insBookmark, error));

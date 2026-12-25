@@ -17,16 +17,20 @@ async function saveLocalTombstones(tombstones) {
 }
 
 /**
- * Add tombstones to local storage in one write, skipping those already there
+ * Add tombstones to local storage in one write, skipping bookmarks that have
+ * one already (bookmarkKey). Uses bookmarkKey() from sync.js.
  * @param {Array} newTombstones - Tombstone objects (createTombstone)
- * @param {Function} matches - Function to check whether two entries match
  */
-async function addLocalTombstones(newTombstones, matches) {
+async function addLocalTombstones(newTombstones) {
   if (newTombstones.length === 0) return;
   const tombstones = await getLocalTombstones();
-  const missing = newTombstones.filter(
-    (tombstone) => !tombstones.some((t) => matches(tombstone, t)),
-  );
+  const known = new Set(tombstones.map(bookmarkKey));
+  const missing = newTombstones.filter((tombstone) => {
+    const key = bookmarkKey(tombstone);
+    if (known.has(key)) return false;
+    known.add(key);
+    return true;
+  });
   if (missing.length > 0) {
     await saveLocalTombstones([...tombstones, ...missing]);
   }

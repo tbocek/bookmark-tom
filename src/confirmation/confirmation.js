@@ -2,98 +2,45 @@
 function findChangedAttribute(a, b) {
   if (a.title !== b.title) return "title";
   if ((a.url || "") !== (b.url || "")) return "url";
-  const pathA = (a.path || []).join("/");
-  const pathB = (b.path || []).join("/");
-  if (pathA !== pathB) return "path";
+  if (JSON.stringify(a.path || []) !== JSON.stringify(b.path || [])) return "path";
   if (a.index !== b.index) return "index";
   return null;
 }
 
-// Show an insertion and a deletion of the same bookmark (same title and
-// path, same title and url, or same url and path) as one change
+// Show an insertion and a deletion of the same bookmark as one change
 function groupChangesForDisplay(changes) {
   let insertions = [...(changes.insertions || [])];
-  let deletions = [...(changes.deletions || [])];
+  const deletions = [...(changes.deletions || [])];
   const updates = [...(changes.updates || [])];
 
-  // Helper to check same title + path (a new url). A bookmark and a folder of
-  // the same name are two things.
-  const isSameTitlePath = (a, b) => {
-    if (a.title !== b.title || Boolean(a.url) !== Boolean(b.url)) return false;
-    const pathA = (a.path || []).join("/");
-    const pathB = (b.path || []).join("/");
-    return pathA === pathB;
-  };
-
-  // Helper to check same title + url (move)
-  const isSameTitleUrl = (a, b) => {
-    return a.title === b.title && (a.url || "") === (b.url || "");
-  };
-
-  // PASS 1: Match new urls (same title + path)
-  let remainingInsertions = [];
-  for (const ins of insertions) {
-    const matchIdx = deletions.findIndex((del) => isSameTitlePath(ins, del));
-    if (matchIdx !== -1) {
-      const del = deletions.splice(matchIdx, 1)[0];
-      const attr = findChangedAttribute(del, ins);
+  const samePath = (a, b) => JSON.stringify(a.path || []) === JSON.stringify(b.path || []);
+  const sameUrl = (a, b) => (a.url || "") === (b.url || "");
+  // Tried in this order, each on what the ones before left
+  const matchers = [
+    // A new url: same title and folder. A bookmark and a folder of the same
+    // name are two things.
+    (a, b) => a.title === b.title && Boolean(a.url) === Boolean(b.url) && samePath(a, b),
+    // A move: same title and url
+    (a, b) => a.title === b.title && sameUrl(a, b),
+    // A new title: same url and folder. Folders have no url, so nothing shows
+    // that two of them are the same one.
+    (a, b) => Boolean(a.url) && sameUrl(a, b) && samePath(a, b),
+  ];
+  for (const matches of matchers) {
+    insertions = insertions.filter((ins) => {
+      const at = deletions.findIndex((del) => matches(ins, del));
+      if (at === -1) return true;
+      const [del] = deletions.splice(at, 1);
       updates.push({
         oldBookmark: del,
         newBookmark: ins,
-        changedAttribute: attr,
+        changedAttribute: findChangedAttribute(del, ins),
       });
-    } else {
-      remainingInsertions.push(ins);
-    }
+      return false;
+    });
   }
 
-  // PASS 2: Match moves (same title + url, different path)
-  insertions = remainingInsertions;
-  remainingInsertions = [];
-  for (const ins of insertions) {
-    const matchIdx = deletions.findIndex((del) => isSameTitleUrl(ins, del));
-    if (matchIdx !== -1) {
-      const del = deletions.splice(matchIdx, 1)[0];
-      const attr = findChangedAttribute(del, ins);
-      updates.push({
-        oldBookmark: del,
-        newBookmark: ins,
-        changedAttribute: attr,
-      });
-    } else {
-      remainingInsertions.push(ins);
-    }
-  }
-
-  // PASS 3: Match new titles (same url + path). Folders have no url, so
-  // nothing shows that two of them are the same one.
-  insertions = remainingInsertions;
-  remainingInsertions = [];
-  for (const ins of insertions) {
-    const matchIdx = ins.url
-      ? deletions.findIndex(
-          (del) =>
-            del.url === ins.url &&
-            (del.path || []).join("/") === (ins.path || []).join("/"),
-        )
-      : -1;
-    if (matchIdx !== -1) {
-      const del = deletions.splice(matchIdx, 1)[0];
-      updates.push({
-        oldBookmark: del,
-        newBookmark: ins,
-        changedAttribute: "title",
-      });
-    } else {
-      remainingInsertions.push(ins);
-    }
-  }
-
-  return {
-    insertions: remainingInsertions,
-    deletions: deletions,
-    updates,
-  };
+  return { insertions, deletions, updates };
 }
 
 // ============================================

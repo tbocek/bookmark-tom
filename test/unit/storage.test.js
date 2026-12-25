@@ -2,6 +2,7 @@ import { expect } from "chai";
 import sinon from "sinon";
 import { loadModule } from "../setup.js";
 
+global.bookmarkKey = loadModule("src/sync.js").bookmarkKey;
 const mod = loadModule("src/storage.js");
 const {
   getLocalTombstones,
@@ -57,24 +58,27 @@ describe("Storage Module", () => {
   });
 
   describe("addLocalTombstones()", () => {
-    const tomb = (title) => ({ title, url: `http://${title}.com`, path: ["Toolbar"], deleted: true });
-    const sameTitle = (a, b) => a.title === b.title;
+    const tomb = (title, path = ["Toolbar"]) => ({ title, url: `http://${title}.com`, path, deleted: true, deletedAt: 1 });
 
-    it("adds the new tombstones in one write, skipping those already there", async () => {
+    it("adds the new tombstones in one write, skipping bookmarks that have one", async () => {
       browser.storage.local.get.resolves({ tombstones: [tomb("a")] });
 
-      await addLocalTombstones([tomb("a"), tomb("b"), tomb("c")], sameTitle);
+      await addLocalTombstones([{ ...tomb("a"), deletedAt: 2 }, tomb("b"), tomb("b"), tomb("a", ["Menu"])]);
 
       expect(browser.storage.local.set.calledOnce).to.be.true;
       const saved = browser.storage.local.set.firstCall.args[0].tombstones;
-      expect(saved.map((t) => t.title)).to.deep.equal(["a", "b", "c"]);
+      expect(saved.map((t) => `${t.path}/${t.title}@${t.deletedAt}`)).to.deep.equal([
+        "Toolbar/a@1",
+        "Toolbar/b@1",
+        "Menu/a@1",
+      ]);
     });
 
     it("writes nothing when all are there or there are none", async () => {
       browser.storage.local.get.resolves({ tombstones: [tomb("a")] });
 
-      await addLocalTombstones([tomb("a")], sameTitle);
-      await addLocalTombstones([], sameTitle);
+      await addLocalTombstones([tomb("a")]);
+      await addLocalTombstones([]);
 
       expect(browser.storage.local.set.called).to.be.false;
     });

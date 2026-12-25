@@ -5,14 +5,14 @@ const mod = loadModule("src/sync.js");
 const {
   arraysEqual,
   bookmarkKey,
-  bookmarksEqual,
   isTombstone,
   isFolder,
   getActive,
   getTombstones,
   createTombstone,
   pathStartsWith,
-  folderHasContent,
+  folderKey,
+  foldersHolding,
   protectFoldersWithContent,
   diffStates,
   movedKeys,
@@ -21,59 +21,49 @@ const {
 
 describe("Sync Helper Functions", () => {
   // ============================================
-  // arraysEqual
+  // baselineAfterApply
   // ============================================
   describe("baselineAfterApply()", () => {
-    const b = (title, index = 0) => ({ title, url: `http://${title}.com`, path: ["Toolbar"], index });
-    const titles = (state) => state.map((e) => `${e.title}@${e.index}`);
+    const b = (title, index = 0, path = ["Toolbar"]) => ({ title, url: `http://${title}.com`, path, index });
+    const titles = (state) => state.map((e) => `${e.path.join("/")}/${e.title}@${e.index}`);
 
-    it("records what the sync pulled, and leaves out what failed", () => {
-      const result = baselineAfterApply(
-        [b("X")],
-        { insertions: [b("Y", 1), b("Z", 2)], deletions: [], updates: [] },
-        [b("X"), b("Y", 1)],
-        [{ action: "add", ...b("Z", 2), error: "refused" }],
-      );
+    it("records what was added and removed here", () => {
+      const result = baselineAfterApply([b("X"), b("D", 1)], {
+        insertions: [b("Y", 2)],
+        deletions: [b("D", 1)],
+      });
 
-      expect(titles(result)).to.deep.equal(["X@0", "Y@1"]);
+      expect(titles(result)).to.deep.equal(["Toolbar/X@0", "Toolbar/Y@2"]);
     });
 
-    it("records a pulled bookmark the user removed right after: its removal is the user's", () => {
-      const result = baselineAfterApply([b("X")], { insertions: [b("Y", 1)], deletions: [], updates: [] }, [b("X")], []);
+    it("records a move as the bookmark in its new folder", () => {
+      const result = baselineAfterApply([b("X"), b("Y", 1)], {
+        insertions: [b("X", 0, ["Toolbar", "F"])],
+        deletions: [b("X")],
+      });
 
-      expect(titles(result)).to.deep.equal(["X@0", "Y@1"]);
-    });
-
-    it("drops a deletion only once it happened", () => {
-      const result = baselineAfterApply(
-        [b("X"), b("D", 1), b("K", 2)],
-        { insertions: [], deletions: [b("D", 1), b("K", 2)], updates: [] },
-        [b("X"), b("K", 2)],
-        [],
-      );
-
-      expect(titles(result)).to.deep.equal(["X@0", "K@2"]);
+      expect(titles(result)).to.deep.equal(["Toolbar/Y@1", "Toolbar/F/X@0"]);
     });
 
     it("keeps the old positions: the folders may not be in the new order yet", () => {
-      const result = baselineAfterApply(
-        [b("X", 0), b("Y", 1)],
-        {
-          insertions: [],
-          deletions: [],
-          updates: [
-            { oldBookmark: b("X", 0), newBookmark: b("X", 1), changedAttribute: "index" },
-            { oldBookmark: b("Y", 1), newBookmark: b("Y", 0), changedAttribute: "index" },
-          ],
-        },
-        [b("X", 0), b("Y", 1)],
-        [],
-      );
+      const result = baselineAfterApply([b("X", 0), b("Y", 1)], {
+        insertions: [b("X", 1), b("Y", 0)],
+        deletions: [],
+      });
 
-      expect(titles(result)).to.deep.equal(["X@0", "Y@1"]);
+      expect(titles(result)).to.deep.equal(["Toolbar/X@0", "Toolbar/Y@1"]);
+    });
+
+    it("leaves the baseline as it is when nothing was made", () => {
+      const baseline = [b("X"), b("Y", 1)];
+
+      expect(baselineAfterApply(baseline, { insertions: [], deletions: [] })).to.deep.equal(baseline);
     });
   });
 
+  // ============================================
+  // arraysEqual
+  // ============================================
   describe("arraysEqual()", () => {
     it("returns true for both null", () => {
       expect(arraysEqual(null, null)).to.be.true;
@@ -129,57 +119,6 @@ describe("Sync Helper Functions", () => {
       const piped = bookmarkKey({ title: "a|b", url: "", path: [] });
       const split = bookmarkKey({ title: "a", url: "", path: ["b"] });
       expect(piped).to.not.equal(split);
-    });
-  });
-
-  // ============================================
-  // bookmarksEqual (3-of-3: title, url, path)
-  // ============================================
-  describe("bookmarksEqual()", () => {
-    it("returns true for matching bookmarks", () => {
-      const a = { title: "X", url: "http://x.com", path: ["Toolbar"] };
-      const b = { title: "X", url: "http://x.com", path: ["Toolbar"] };
-      expect(bookmarksEqual(a, b)).to.be.true;
-    });
-
-    it("returns true when url is undefined vs empty string", () => {
-      const a = { title: "F", path: ["Toolbar"] }; // url undefined
-      const b = { title: "F", url: "", path: ["Toolbar"] };
-      expect(bookmarksEqual(a, b)).to.be.true;
-    });
-
-    it("ignores index differences", () => {
-      const a = {
-        title: "X",
-        url: "http://x.com",
-        path: ["Toolbar"],
-        index: 0,
-      };
-      const b = {
-        title: "X",
-        url: "http://x.com",
-        path: ["Toolbar"],
-        index: 5,
-      };
-      expect(bookmarksEqual(a, b)).to.be.true;
-    });
-
-    it("returns false for different titles", () => {
-      const a = { title: "X", url: "http://x.com", path: ["Toolbar"] };
-      const b = { title: "Y", url: "http://x.com", path: ["Toolbar"] };
-      expect(bookmarksEqual(a, b)).to.be.false;
-    });
-
-    it("returns false for different paths", () => {
-      const a = { title: "X", url: "http://x.com", path: ["A"] };
-      const b = { title: "X", url: "http://x.com", path: ["B"] };
-      expect(bookmarksEqual(a, b)).to.be.false;
-    });
-
-    it("returns false for different urls", () => {
-      const a = { title: "X", url: "http://a.com", path: ["Toolbar"] };
-      const b = { title: "X", url: "http://b.com", path: ["Toolbar"] };
-      expect(bookmarksEqual(a, b)).to.be.false;
     });
   });
 
@@ -290,41 +229,33 @@ describe("Sync Helper Functions", () => {
   });
 
   // ============================================
-  // folderHasContent
+  // foldersHolding
   // ============================================
-  describe("folderHasContent()", () => {
-    it("returns true when folder has active content", () => {
-      const folder = { title: "F", path: ["Toolbar"] };
-      const bookmarks = [
-        { title: "X", url: "http://x.com", path: ["Toolbar", "F"] },
-      ];
-      expect(folderHasContent(folder, bookmarks)).to.be.true;
+  describe("foldersHolding()", () => {
+    const holds = (folder, state) => foldersHolding(state).has(folderKey(folder));
+    const f = { title: "F", path: ["Toolbar"] };
+
+    it("names the folders an entry is in, at any depth", () => {
+      const state = [{ title: "X", url: "http://x.com", path: ["Toolbar", "F", "Sub"] }];
+
+      expect(holds(f, state)).to.be.true;
+      expect(holds({ title: "Sub", path: ["Toolbar", "F"] }, state)).to.be.true;
+      expect(holds({ title: "G", path: ["Toolbar"] }, state)).to.be.false;
     });
 
-    it("returns false when folder only has tombstone children", () => {
-      const folder = { title: "F", path: ["Toolbar"] };
-      const bookmarks = [
-        {
-          title: "X",
-          url: "http://x.com",
-          path: ["Toolbar", "F"],
-          deleted: true,
-        },
-      ];
-      expect(folderHasContent(folder, bookmarks)).to.be.false;
+    it("an empty folder holds something too: the folder above keeps it", () => {
+      expect(holds(f, [{ title: "Empty", path: ["Toolbar", "F"] }])).to.be.true;
     });
 
-    it("returns true for nested content", () => {
-      const folder = { title: "F", path: ["Toolbar"] };
-      const bookmarks = [
-        { title: "X", url: "http://x.com", path: ["Toolbar", "F", "Sub"] },
-      ];
-      expect(folderHasContent(folder, bookmarks)).to.be.true;
+    it("tombstones hold nothing", () => {
+      expect(holds(f, [{ title: "X", url: "http://x.com", path: ["Toolbar", "F"], deleted: true }])).to.be.false;
+      expect(holds(f, [])).to.be.false;
     });
 
-    it("returns false for empty folder", () => {
-      const folder = { title: "F", path: ["Toolbar"] };
-      expect(folderHasContent(folder, [])).to.be.false;
+    it("tells a folder named a/b from b inside a", () => {
+      const state = [{ title: "X", url: "http://x.com", path: ["Toolbar", "a/b"] }];
+
+      expect(holds({ title: "b", path: ["Toolbar", "a"] }, state)).to.be.false;
     });
   });
 

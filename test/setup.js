@@ -11,9 +11,7 @@ global.browser = {
     getSubTree: sinon.stub(),
     search: sinon.stub(),
     remove: sinon.stub(),
-    removeTree: sinon.stub(),
     create: sinon.stub(),
-    update: sinon.stub(),
     move: sinon.stub(),
     onChanged: {
       addListener: sinon.stub(),

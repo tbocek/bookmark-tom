@@ -2,7 +2,7 @@
 
 **What**: Tom's Bookmark Saver is a browser extension designed to synchronize bookmarks between your local browser and a remote WebDAV server. It handles authentication, fetching, updating, and synchronizing of bookmarks to ensure data consistency between local and remote sources. The extension also includes a confirmation interface for reviewing changes before they are applied.
 
-**Why**: Since I have multiple machines which are synchronized with Nextcloud, I also wanted a simple solution for syncing bookmarks. Unfortunately, the export/import feature of Firefox creates files with modified content and a new timestamp, so I ended up with a lot of conflicts. Another option is to use FireFox sync, but this requires yet another account, or alternatively [self-host](https://github.com/mozilla-services/syncstorage-rs) it. Both options are not optimal and I wanted to have something that works with my existing setup. Also, I wanted to try GenAI, so this seems like a good real-world project ([read my findings](Background.md)).
+**Why**: Since I have multiple machines which are synchronized with Nextcloud, I also wanted a simple solution for syncing bookmarks. Unfortunately, the export/import feature of Firefox creates files with modified content and a new timestamp, so I ended up with a lot of conflicts. Another option is to use Firefox Sync, but this requires yet another account, or alternatively [self-host](https://github.com/mozilla-services/syncstorage-rs) it. Both options are not optimal and I wanted to have something that works with my existing setup. Also, I wanted to try GenAI, so this seems like a good real-world project ([read my findings](Background.md)).
 
 **How**: Plain JavaScript with HTML/CSS, no build step and no runtime dependencies.
 
@@ -44,11 +44,18 @@ npm run build   # packages src/ into web-ext-artifacts/
 ```
 
 ## Extension/Addon Setup
-To make this extension/addon work, setup your webdav settings as shown in this screen:
+To make this extension/addon work, enter your WebDAV settings in the options:
 
 ![setup](setup.png)
 
-"Test connection" reads the file on WebDAV to check the settings and saves them if that works. If the file does not exist yet, it checks that its folder does: the first sync creates the file, but not the folder.
+* **WebDAV URL, Username, Password**: the full URL of the bookmark file, for example on Nextcloud. The folder has to exist; the first sync creates the file.
+* **Check every (minutes)**: how often the timer syncs (default: 5).
+* **Ask before applying sync changes**: "Only for removals or more than 10 changes" (default) or "Always".
+* **Save** stores the settings. **Test connection** reads the file on WebDAV to check them and saves them if that works. If the file does not exist yet, it checks that its folder does.
+* **Download config** / **Load config** save the settings to a file and read them back, to set up another machine. The file holds your password in clear text.
+* **Clear tombstones older than** removes old tombstones (see [Tombstones](#tombstones)) on WebDAV and in this browser.
+* **Push this version to WebDAV**: see [This Version Is Master](#this-version-is-master).
+* **Show debug logs** prints the last 3 syncs that changed something to the browser console.
 
 ### Synchronization
 
@@ -56,17 +63,11 @@ Once the configuration works, check the sync popup for errors. After a successfu
 
 ![popup](popup.png)
 
-If something is wrong, the error message is shown in this popup. The WebDAV folder has to exist; if the file does not exist yet, the first sync creates it.
+If something is wrong, the error message is shown in this popup, and the toolbar button shows a red "!". A change Firefox refused is listed there too.
 
-Once the WebDAV folder is set up, synchronization can start. Changes are applied automatically as long as no bookmark would be removed from this browser and no more than 10 bookmarks change at once. Moves, renamed titles and position changes count as kept. Otherwise a confirmation screen opens. To confirm every change, set "Ask before applying sync changes" to "Always" in the options. Depending on if it is a local sync or remote sync the following screen is shown:
+Changes are applied automatically as long as no bookmark would be removed from this browser and no more than 10 bookmarks change at once. Moves, renamed titles and position changes count as kept. Otherwise the sync asks first (see [Synchronization Triggers](#synchronization-triggers)). To confirm every change, set "Ask before applying sync changes" to "Always" in the options. The confirmation page shows the changes coming from WebDAV under "This browser", and your changes going to WebDAV under "WebDAV". Nothing is applied until you click Proceed:
 
-For local changes:
-
-![local](local.png)
-
-For remote changes:
-
-![remote](remote.png)
+![confirmation](confirmation.png)
 
 ### This Version Is Master
 
@@ -135,7 +136,7 @@ When a bookmark or folder is deleted, a **tombstone** record is created instead 
 {
   title: "Deleted Bookmark",
   url: "https://example.com",
-  path: ["Toolbar", "Work"],
+  path: ["Bookmarks Toolbar", "Work"],
   deleted: true,
   deletedAt: 1706745600000
 }
@@ -324,7 +325,7 @@ This prevents:
 - Sync-applied changes being recorded as new local changes
 - Cascading sync operations
 
-A change the user makes while a sync applies its changes is still recorded, and the sync stops right there, so that nothing it would do next undoes the change (moving back a bookmark the user just moved). It writes nothing to WebDAV, and the next sync starts from the new state.
+A change the user makes while a sync applies its changes is still recorded, and the sync stops right there, so that nothing it would do next undoes the change (moving back a bookmark the user just moved). It writes nothing to WebDAV. What it changed here until then is recorded as synced, and the next sync does the rest from the new state.
 
 ### Folders Without a Name and Separators
 
@@ -345,7 +346,7 @@ Separators are not synced either: they all look alike, so the sync cannot tell o
 ### Event-Driven Sync
 - A bookmark change in this browser starts a sync one second later. Further changes within that second restart the wait.
 
-Only "Sync now" opens the confirmation page right away. When a sync started by the timer or by a bookmark change needs confirmation, a notification asks first, so that bookmarking a page does not pull you to another tab. Proceed applies exactly the changes the page shows: if a newer sync replaced them meanwhile, the page reloads with the new ones.
+Only "Sync now" opens the confirmation page right away. When a sync started by the timer or by a bookmark change needs confirmation, a notification asks first, so that bookmarking a page does not pull you to another tab. Proceed applies exactly the changes the page shows: if a newer sync replaced them meanwhile, the page reloads with the new ones. A sync that finds nothing left to do closes a page that still shows older changes.
 
 ## Browser Compatibility
-The extension works with Firefox 140 or newer on the desktop. It does not work with Fennec / Firefox for Android or Wolvic due to no supporting the [bookmark API](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks).
+The extension works with Firefox 140 or newer on the desktop. It does not work with Fennec / Firefox for Android or Wolvic, because they do not support the [bookmark API](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks).

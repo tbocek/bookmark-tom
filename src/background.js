@@ -112,21 +112,14 @@ function createApplyFailedError(failures) {
  */
 function keptTombstones(active, ...lists) {
   const present = new Set(active.map(bookmarkKey));
-  const holding = new Set();
-  for (const entry of active) {
-    const path = entry.path || [];
-    for (let i = 1; i <= path.length; i++) {
-      holding.add(JSON.stringify(path.slice(0, i)));
-    }
-  }
+  const holding = foldersHolding(active);
   const seen = new Set();
   return getTombstones(lists.flat()).filter((tombstone) => {
     const key = bookmarkKey(tombstone);
     if (seen.has(key)) return false;
     seen.add(key);
     if (present.has(key)) return false;
-    const folderPath = JSON.stringify([...(tombstone.path || []), tombstone.title]);
-    return Boolean(tombstone.url) || !holding.has(folderPath);
+    return Boolean(tombstone.url) || !holding.has(folderKey(tombstone));
   });
 }
 
@@ -607,8 +600,10 @@ async function syncAllBookmarksOnce(
     if (!localChangedSince(localVersion)) {
       await saveLastSyncedState(localBookmarks);
     }
-    // Whatever waited for confirmation before is out of date
-    await dropPendingConfirmation();
+    // What waits for confirmation (a page, or behind the notification) is out
+    // of date: there is nothing to apply. The page closes without taking the
+    // user to another tab.
+    await finishSync({ restoreFocus: false });
     await setSyncStatus(`Last sync: ${formatSyncTime()}`);
     return;
   }
@@ -788,8 +783,8 @@ async function handleSync(config, page = {}) {
  *   changes. The others are applied; nothing is written to WebDAV.
  *
  * Whenever the baseline cannot become what was written, it still records the
- * changes made here that worked (baselineAfterApply): what was pulled from
- * WebDAV is on both sides now. The refused changes are tried again next time.
+ * changes made here (baselineAfterApply): what was pulled from WebDAV is on
+ * both sides now. What was refused or not reached is tried again next time.
  */
 async function applySync(
   config,
@@ -838,20 +833,20 @@ async function applySync(
     await getRootNameMap(),
   );
   let baselineSaved = false;
+  // The changes made here, for the baseline if it cannot be saved
+  const done = { deletions: [], insertions: [] };
 
   try {
     // Apply local changes (deletions and insertions). They go through
     // ownBookmarks, so the listeners know these events are the sync's; a
     // change the user makes meanwhile is still recorded and stops them.
-    if (localChanges) {
-      failures.push(
-        ...(await modifyLocalBookmarks(
-          localChanges.deletions || [],
-          localChanges.insertions || [],
-          { folders, interrupted },
-        )),
-      );
-    }
+    failures.push(
+      ...(await modifyLocalBookmarks(
+        localChanges.deletions,
+        localChanges.insertions,
+        { folders, interrupted, done },
+      )),
+    );
 
     // The user changed bookmarks meanwhile: stop before restoring or moving
     // anything below, which could undo what they just did.
@@ -861,7 +856,7 @@ async function applySync(
 
     // Everything in the merged order
     failures.push(
-      ...(await arrangeFolders(pendingNewState || [], folders, interrupted)),
+      ...(await arrangeFolders(pendingNewState, folders, interrupted)),
     );
     const finalBookmarks = await getLocalBookmarksSnapshot();
 
@@ -886,8 +881,8 @@ async function applySync(
     // The tombstones WebDAV has (with their dates) and the sync's new ones
     const filteredTombstones = keptTombstones(
       finalBookmarks,
-      remoteState || [],
-      pendingNewState || [],
+      remoteState,
+      pendingNewState,
     );
 
     // Update remote, unless another machine wrote meanwhile (throws)
@@ -913,15 +908,9 @@ async function applySync(
     await saveLastSyncedState(finalBookmarks);
     baselineSaved = true;
   } finally {
-    if (!baselineSaved && hasChanges(localChanges)) {
+    if (!baselineSaved && hasChanges(done)) {
       try {
-        const snapshot = await getLocalBookmarksSnapshot();
-        const recorded = baselineAfterApply(
-          baseline,
-          localChanges,
-          snapshot,
-          failures,
-        );
+        const recorded = baselineAfterApply(baseline, done);
         if (JSON.stringify(recorded) !== JSON.stringify(baseline)) {
           await saveLastSyncedState(recorded);
         }
@@ -1048,7 +1037,7 @@ function queueBookmarkEvent(type) {
     pendingLocalEvents++;
     return runExclusive(async () => {
       try {
-        await addLocalTombstones(tombstones, bookmarksEqual);
+        await addLocalTombstones(tombstones);
         // Two copies of a bookmark in one folder are one for the sync
         if (type !== "removed") {
           await removeDuplicateBookmarks(id);
@@ -1113,7 +1102,7 @@ async function handleClearTombstones(config, maxAgeDays) {
     const shouldClear = (t) =>
       maxAgeDays === 0 || now - t.deletedAt >= maxAgeMs;
 
-    // 1. Clear from remote
+    // 1. Clear from remote (written only if something was cleared)
     let clearedRemote = 0;
     const remoteData = await fetchWebDAV(
       config.url,
@@ -1121,25 +1110,27 @@ async function handleClearTombstones(config, maxAgeDays) {
       config.password,
     );
     if (remoteData !== null) {
-      const remoteBookmarks = getActive(remoteData);
       const remoteTombstones = getTombstones(remoteData);
       const remainingRemote = remoteTombstones.filter((t) => !shouldClear(t));
       clearedRemote = remoteTombstones.length - remainingRemote.length;
-      await updateWebDAVIfUnchanged(
-        config.url,
-        config.username,
-        config.password,
-        [...remoteBookmarks, ...remainingRemote],
-        remoteData,
-      );
+      if (clearedRemote > 0) {
+        await updateWebDAVIfUnchanged(
+          config.url,
+          config.username,
+          config.password,
+          [...getActive(remoteData), ...remainingRemote],
+          remoteData,
+        );
+      }
     }
 
     // 2. Clear from local (the baseline holds no tombstones)
-    let clearedLocal = 0;
     const localTombstones = await getLocalTombstones();
     const remainingLocal = localTombstones.filter((t) => !shouldClear(t));
-    clearedLocal = localTombstones.length - remainingLocal.length;
-    await saveLocalTombstones(remainingLocal);
+    const clearedLocal = localTombstones.length - remainingLocal.length;
+    if (clearedLocal > 0) {
+      await saveLocalTombstones(remainingLocal);
+    }
 
     return { success: true, clearedRemote, clearedLocal };
   } catch (error) {
