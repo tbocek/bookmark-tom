@@ -205,7 +205,8 @@ async function loadConfig() {
     url: result.webdavUrl || "",
     username: result.webdavUsername || "",
     password: result.webdavPassword || "",
-    // At least a minute: a zero or negative interval would sync non-stop
+    // Minutes; none (or 0) means 5, and never less than one: a negative
+    // interval would sync non-stop
     checkInterval: Math.max(1, parseInt(result.checkIntervalMinutes, 10) || 5),
     // "always": confirm every sync that adds or removes something.
     // "removals" (default): confirm only removals from this browser and large changes.

@@ -124,7 +124,7 @@ By comparing both local and remote against the **same baseline** (oldRemoteState
 A bookmark is identified by its **title, url and path** (folder hierarchy). Its position (`index`) is not part of the identity:
 
 - Same title, url and path at a different index: the same bookmark at a new position. The sync only moves it.
-- Two copies with the same title and url in one folder are one bookmark to the sync. The extension merges them, and folders with the same name in one folder too: at startup, and whenever you add, move or change a bookmark.
+- Two copies with the same title and url in one folder are one bookmark to the sync. The extension merges them, and folders with the same name in one folder too: at startup, and whenever you add, move or change a bookmark (the copy you just touched is kept). Folders without a name are left alone.
 - A new title, url or folder: the old bookmark is removed and a new one is added (delete + insert). The confirmation page shows such a pair as one change (a new title, a new url or a move).
 
 ### Tombstones
@@ -174,22 +174,29 @@ Remote:      { title: "News", url: "https://news.com/updated" }
 Result:      "News" with https://news.com/updated stays
 ```
 
-Positions are merged per bookmark: a position changed on the syncing machine wins over one changed on WebDAV; otherwise the position from WebDAV is used. After applying the changes, the sync puts each folder whose order differs into the merged order, so a folder sorted on one machine arrives sorted, and a new or renamed folder keeps its place.
+Positions are merged per folder. The order on WebDAV is the start: it holds what the other machines moved. What the syncing machine moved or added goes right after the bookmark it follows there; a bookmark added at the end stays at the end, one added at the top stays at the top. If both machines moved the same bookmark, the syncing machine wins. After applying the changes, the sync puts each folder whose order differs into the merged order, so a folder sorted on one machine arrives sorted, and a new or renamed folder keeps its place.
+
+```
+Baseline:    a b c d e
+Local:       e a b c d      (e moved to the top)
+Remote:      b c d e a      (a moved to the end)
+                     ↓
+Result:      e b c d a      (both moves)
+```
 
 ### Corner Cases and Edge Scenarios
 
 #### Index-Only Changes
 
-When a bookmark's position changes as a **side effect** of another operation (adding/removing a sibling), this is not considered an intentional edit:
+When a bookmark's position changes as a **side effect** of another operation (adding/removing a sibling), this is not considered a move: a bookmark counts as moved only if its order relative to the bookmarks that were there before changed.
 
 ```
-Machine A: Deletes bookmark X at index 2
-Machine B: Adds bookmark Y at index 1 (shifts X to index 3)
+Baseline:    x a b c
+Local:       y x a b c      (y added at the top: every index shifts)
+Remote:      x c a b        (c moved up)
                      ↓
-           The deletion proceeds, Y stays at index 1
+Result:      y x c a b      (the move from the other machine arrives)
 ```
-
-Rationale: The user on Machine B didn't intentionally "edit" X's index - it shifted automatically.
 
 #### Folder Deletion with New Content
 
@@ -317,7 +324,7 @@ This prevents:
 - Sync-applied changes being recorded as new local changes
 - Cascading sync operations
 
-A change the user makes while a sync applies its changes is still recorded. That sync then writes nothing to WebDAV, and the next sync starts from the new state.
+A change the user makes while a sync applies its changes is still recorded, and the sync stops right there, so that nothing it would do next undoes the change (moving back a bookmark the user just moved). It writes nothing to WebDAV, and the next sync starts from the new state.
 
 ### Folders Without a Name and Separators
 
@@ -337,6 +344,8 @@ Separators are not synced either: they all look alike, so the sync cannot tell o
 
 ### Event-Driven Sync
 - A bookmark change in this browser starts a sync one second later. Further changes within that second restart the wait.
+
+Only "Sync now" opens the confirmation page right away. When a sync started by the timer or by a bookmark change needs confirmation, a notification asks first, so that bookmarking a page does not pull you to another tab. Proceed applies exactly the changes the page shows: if a newer sync replaced them meanwhile, the page reloads with the new ones.
 
 ## Browser Compatibility
 The extension works with Firefox 140 or newer on the desktop. It does not work with Fennec / Firefox for Android or Wolvic due to no supporting the [bookmark API](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks).

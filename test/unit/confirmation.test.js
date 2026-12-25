@@ -25,6 +25,17 @@ describe("Confirmation page", () => {
     const kinds = (grouped) =>
       grouped.updates.map((u) => [u.changedAttribute, u.oldBookmark.title, u.newBookmark.title]);
 
+    it("does not take a new folder for a bookmark of the same name", () => {
+      const grouped = groupChangesForDisplay({
+        deletions: [bm("News", "https://news.com")],
+        insertions: [{ title: "News", path: ["Toolbar"], index: 0 }],
+      });
+
+      expect(grouped.updates).to.be.empty;
+      expect(grouped.deletions, "still counted as deleted").to.have.lengthOf(1);
+      expect(grouped.insertions).to.have.lengthOf(1);
+    });
+
     it("shows a new title as one change, not a removal and an addition", () => {
       const grouped = groupChangesForDisplay({
         deletions: [bm("News", "https://news.com")],

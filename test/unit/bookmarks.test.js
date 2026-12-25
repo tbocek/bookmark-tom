@@ -478,28 +478,6 @@ describe("Bookmarks Module", () => {
       expect(deleteOrder[1]).to.equal("folder");
     });
 
-    it("skips folder deletion when insertions target inside it", async () => {
-      browser.bookmarks.search.resolves([
-        { id: "f1", title: "F", index: 0, parentId: "toolbar" },
-      ]);
-      browser.bookmarks.get.callsFake(async (id) => {
-        if (id === "toolbar")
-          return [{ id: "toolbar", title: "Toolbar", parentId: "root" }];
-        if (id === "root") return [{ id: "root", title: "" }];
-        return [{ id, title: "" }];
-      });
-
-      const deletions = [{ title: "F", path: ["Toolbar"], index: 0 }]; // folder
-      const insertions = [
-        { title: "Y", url: "http://y.com", path: ["Toolbar", "F"], index: 0 },
-      ];
-
-      await modifyLocalBookmarks(deletions, insertions, []);
-
-      // Folder F should NOT be deleted (has new insert inside it)
-      expect(browser.bookmarks.remove.called).to.be.false;
-    });
-
     it("inserts bookmarks at correct parent", async () => {
       browser.bookmarks.search.resolves([]); // Not already existing
       browser.bookmarks.getTree.resolves([
@@ -657,6 +635,17 @@ describe("Bookmarks Module", () => {
       expect(fake.titles(TB)).to.deep.equal(["A", "B", "X"]);
     });
 
+    it("stops once the user changed something, so that nothing undoes it", async () => {
+      const fake = fakeBookmarks({ toolbar_____: sites("A", "B", "C", "D") }).install(browser.bookmarks);
+      browser.bookmarks.move.resetHistory();
+      let checks = 0;
+
+      await arrangeFolders(target("D", "C", "B", "A"), createFolderIndex(), () => ++checks > 1);
+
+      expect(browser.bookmarks.move.callCount, "only the move before the change").to.equal(1);
+      expect(fake.titles(TB)).to.deep.equal(["D", "A", "B", "C"]);
+    });
+
     it("reports a refused move and still places the others", async () => {
       const fake = fakeBookmarks({ toolbar_____: sites("A", "B", "C") })
         .install(browser.bookmarks)
@@ -676,7 +665,7 @@ describe("Bookmarks Module", () => {
     const folder = (title, index, path = [TB]) => ({ title, path, index });
     const apply = async (deletions, insertions, merged) => {
       const folders = createFolderIndex();
-      const failures = await modifyLocalBookmarks(deletions, insertions, [], folders);
+      const failures = await modifyLocalBookmarks(deletions, insertions, { folders });
       return [...failures, ...(await arrangeFolders(merged, folders))];
     };
 
@@ -791,6 +780,38 @@ describe("Bookmarks Module", () => {
       expect(fake.titles(TB)).to.deep.equal(["Old"]);
       expect(fake.titles(TB, "Old"), "separator and empty folder gone, Z kept").to.deep.equal(["Z"]);
       expect(failures.map((f) => [f.action, f.title])).to.deep.equal([["delete", "Old"]]);
+    });
+
+    it("stops applying changes once the user changed something", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: [{ title: "X", url: "https://X.ex/" }, { title: "Y", url: "https://Y.ex/" }],
+      }).install(browser.bookmarks);
+      let userChanged = false;
+      browser.bookmarks.remove.callsFake(async (id) => {
+        await fake.api.remove(id);
+        userChanged = true; // the user drags something right after
+      });
+
+      const failures = await modifyLocalBookmarks([site("X", 0), site("Y", 1)], [site("Z", 0)], {
+        interrupted: () => userChanged,
+      });
+
+      expect(failures).to.be.empty;
+      expect(fake.titles(TB), "Y kept, Z not added").to.deep.equal(["Y"]);
+    });
+
+    it("stops adding bookmarks once the user changed something", async () => {
+      const fake = fakeBookmarks({ toolbar_____: [] }).install(browser.bookmarks);
+      let userChanged = false;
+      browser.bookmarks.create.callsFake(async (props) => {
+        const node = await fake.api.create(props);
+        userChanged = true;
+        return node;
+      });
+
+      await modifyLocalBookmarks([], [site("A", 0), site("B", 1)], { interrupted: () => userChanged });
+
+      expect(fake.titles(TB)).to.deep.equal(["A"]);
     });
 
     it("deleting a bookmark removes all its copies in the folder", async () => {

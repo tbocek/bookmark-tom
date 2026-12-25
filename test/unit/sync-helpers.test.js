@@ -6,7 +6,6 @@ const {
   arraysEqual,
   bookmarkKey,
   bookmarksEqual,
-  findExact,
   isTombstone,
   isFolder,
   getActive,
@@ -16,7 +15,7 @@ const {
   folderHasContent,
   protectFoldersWithContent,
   diffStates,
-  categorizeChanges,
+  movedKeys,
   baselineAfterApply,
 } = mod;
 
@@ -56,7 +55,7 @@ describe("Sync Helper Functions", () => {
       expect(titles(result)).to.deep.equal(["X@0", "K@2"]);
     });
 
-    it("takes the new position of a reordered bookmark, unless moving it failed", () => {
+    it("keeps the old positions: the folders may not be in the new order yet", () => {
       const result = baselineAfterApply(
         [b("X", 0), b("Y", 1)],
         {
@@ -68,10 +67,10 @@ describe("Sync Helper Functions", () => {
           ],
         },
         [b("X", 0), b("Y", 1)],
-        [{ action: "reorder", ...b("Y", 0), error: "refused" }],
+        [],
       );
 
-      expect(titles(result)).to.deep.equal(["X@1", "Y@1"]);
+      expect(titles(result)).to.deep.equal(["X@0", "Y@1"]);
     });
   });
 
@@ -109,61 +108,27 @@ describe("Sync Helper Functions", () => {
   // bookmarkKey
   // ============================================
   describe("bookmarkKey()", () => {
-    it("generates key from title, path, url", () => {
-      const key = bookmarkKey({
-        title: "Test",
-        url: "http://test.com",
-        path: ["Toolbar"],
-      });
-      expect(key).to.equal("Test|Toolbar|http://test.com");
+    it("is the same for the same title, path and url, whatever the position", () => {
+      const a = { title: "X", url: "http://x.com", path: ["Toolbar", "Sub"], index: 0 };
+      expect(bookmarkKey(a)).to.equal(bookmarkKey({ ...a, index: 7 }));
     });
 
-    it("handles empty url", () => {
-      const key = bookmarkKey({ title: "Folder", url: "", path: ["Toolbar"] });
-      expect(key).to.equal("Folder|Toolbar|");
+    it("treats a missing url like an empty one (folders)", () => {
+      expect(bookmarkKey({ title: "F", path: ["Toolbar"] })).to.equal(
+        bookmarkKey({ title: "F", url: "", path: ["Toolbar"] }),
+      );
     });
 
-    it("handles undefined url (folder)", () => {
-      const key = bookmarkKey({ title: "Folder", path: ["Toolbar"] });
-      expect(key).to.equal("Folder|Toolbar|");
+    it("tells apart what only looks alike when joined: a folder named a/b and b inside a", () => {
+      const named = bookmarkKey({ title: "X", url: "http://x.com", path: ["a/b"] });
+      const nested = bookmarkKey({ title: "X", url: "http://x.com", path: ["a", "b"] });
+      expect(named).to.not.equal(nested);
     });
 
-    it("handles empty path", () => {
-      const key = bookmarkKey({
-        title: "X",
-        url: "http://x.com",
-        path: [],
-      });
-      expect(key).to.equal("X||http://x.com");
-    });
-
-    it("joins multi-segment paths with /", () => {
-      const key = bookmarkKey({
-        title: "X",
-        url: "http://x.com",
-        path: ["Toolbar", "Sub", "Deep"],
-      });
-      expect(key).to.equal("X|Toolbar/Sub/Deep|http://x.com");
-    });
-
-    it("pipe in title causes key collision (documents known limitation)", () => {
-      // Title "a|b" with path [] and url "" produces "a|b||"
-      const key1 = bookmarkKey({ title: "a|b", url: "", path: [] });
-      // Title "a" with path ["b"] and url "" produces "a|b|"
-      const key2 = bookmarkKey({ title: "a", url: "", path: ["b"] });
-      // These happen to collide due to pipe delimiter
-      expect(key1).to.equal("a|b||");
-      expect(key2).to.equal("a|b|");
-      // They're different strings in this case, but a crafted example could collide
-    });
-
-    it("slash in path segment name is embedded in key", () => {
-      const key = bookmarkKey({
-        title: "X",
-        url: "",
-        path: ["a/b"],
-      });
-      expect(key).to.equal("X|a/b|");
+    it("tells apart a | in a title from the next field", () => {
+      const piped = bookmarkKey({ title: "a|b", url: "", path: [] });
+      const split = bookmarkKey({ title: "a", url: "", path: ["b"] });
+      expect(piped).to.not.equal(split);
     });
   });
 
@@ -215,31 +180,6 @@ describe("Sync Helper Functions", () => {
       const a = { title: "X", url: "http://a.com", path: ["Toolbar"] };
       const b = { title: "X", url: "http://b.com", path: ["Toolbar"] };
       expect(bookmarksEqual(a, b)).to.be.false;
-    });
-  });
-
-  // ============================================
-  // findExact
-  // ============================================
-  describe("findExact()", () => {
-    const list = [
-      { title: "A", url: "http://a.com", path: ["Toolbar"] },
-      { title: "B", url: "http://b.com", path: ["Toolbar"] },
-    ];
-
-    it("finds matching bookmark in list", () => {
-      const target = { title: "A", url: "http://a.com", path: ["Toolbar"] };
-      expect(findExact(target, list)).to.deep.include({ title: "A" });
-    });
-
-    it("returns undefined when not found", () => {
-      const target = { title: "Z", url: "http://z.com", path: ["Toolbar"] };
-      expect(findExact(target, list)).to.be.undefined;
-    });
-
-    it("returns undefined for empty list", () => {
-      const target = { title: "A", url: "http://a.com", path: ["Toolbar"] };
-      expect(findExact(target, [])).to.be.undefined;
     });
   });
 
@@ -525,73 +465,27 @@ describe("Sync Helper Functions", () => {
   });
 
   // ============================================
-  // categorizeChanges
+  // movedKeys
   // ============================================
-  describe("categorizeChanges()", () => {
-    it("detects unchanged items", () => {
-      const old = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 0 },
-      ];
-      const current = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 0 },
-      ];
-      const result = categorizeChanges(old, current, []);
-      expect(result.unchanged).to.have.lengthOf(1);
-      expect(result.deleted).to.be.empty;
-      expect(result.added).to.be.empty;
+  describe("movedKeys()", () => {
+    const keys = (letters) => letters.split("");
+    const moved = (before, after) => [...movedKeys(keys(before), keys(after))].sort().join("");
+
+    it("an addition or a removal above shifts positions but moves nothing", () => {
+      expect(moved("abcd", "xabcd")).to.equal("");
+      expect(moved("abcd", "abxcd")).to.equal("");
+      expect(moved("abcd", "bcd")).to.equal("");
     });
 
-    it("detects deleted items with tombstone", () => {
-      const old = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 0 },
-      ];
-      const current = [];
-      const tombstones = [
-        {
-          title: "X",
-          url: "http://x.com",
-          path: ["Toolbar"],
-          index: 0,
-          deleted: true,
-        },
-      ];
-      const result = categorizeChanges(old, current, tombstones);
-      expect(result.deleted).to.have.lengthOf(1);
-      expect(result.unchanged).to.be.empty;
+    it("names the bookmark that moved, not the ones it passed", () => {
+      expect(moved("abcde", "eabcd")).to.equal("e");
+      expect(moved("abcde", "bcdea")).to.equal("a");
+      expect(moved("abcde", "adbce")).to.equal("d");
     });
 
-    it("detects added items", () => {
-      const old = [];
-      const current = [
-        { title: "Y", url: "http://y.com", path: ["Toolbar"], index: 0 },
-      ];
-      const result = categorizeChanges(old, current, []);
-      expect(result.added).to.have.lengthOf(1);
-      expect(result.added[0].title).to.equal("Y");
-    });
-
-    it("handles mixed categorization", () => {
-      const old = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 0 },
-        { title: "Y", url: "http://y.com", path: ["Toolbar"], index: 1 },
-      ];
-      const current = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 0 },
-        { title: "Z", url: "http://z.com", path: ["Toolbar"], index: 1 },
-      ];
-      const tombstones = [
-        {
-          title: "Y",
-          url: "http://y.com",
-          path: ["Toolbar"],
-          index: 1,
-          deleted: true,
-        },
-      ];
-      const result = categorizeChanges(old, current, tombstones);
-      expect(result.unchanged).to.have.lengthOf(1); // X
-      expect(result.deleted).to.have.lengthOf(1); // Y
-      expect(result.added).to.have.lengthOf(1); // Z
+    it("keeps the longest run that stayed in order", () => {
+      expect(moved("abcdef", "fedcba")).to.have.lengthOf(5);
+      expect(moved("abcdef", "badcfe")).to.have.lengthOf(3);
     });
   });
 

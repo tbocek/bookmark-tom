@@ -111,14 +111,9 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      // Should update local X to new path or delete+insert
-      const hasUpdate = result.localChanges.updates.some((u) =>
-        u.new.path.includes("F2"),
-      );
-      const hasDeleteAndInsert =
-        result.localChanges.deletions.some((d) => d.path.includes("F1")) &&
-        result.localChanges.insertions.some((i) => i.path.includes("F2"));
-      expect(hasUpdate || hasDeleteAndInsert).to.be.true;
+      // A move is a deletion at the old path and an insertion at the new one
+      expect(result.localChanges.deletions.some((d) => d.path.includes("F1"))).to.be.true;
+      expect(result.localChanges.insertions.some((i) => i.path.includes("F2"))).to.be.true;
     });
 
     it("Case 4: A renames X to Y, B renames X to Y", () => {
@@ -142,14 +137,8 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      // Should have update to change title
-      const hasUpdate = result.localChanges.updates.some(
-        (u) => u.new.title === "Y",
-      );
-      const hasInsert = result.localChanges.insertions.some(
-        (i) => i.title === "Y",
-      );
-      expect(hasUpdate || hasInsert).to.be.true;
+      // A new title is a new bookmark: Y arrives, X stays (no tombstone)
+      expect(result.localChanges.insertions.some((i) => i.title === "Y")).to.be.true;
     });
 
     it("Case 5: A edits X url, B updates url", () => {
@@ -677,20 +666,15 @@ describe("3-State Sync Algorithm", () => {
       // Different attributes changed - should merge without conflict
     });
 
-    it("Case 17: Both edit index -> local wins (no conflict for index)", () => {
-      // Initial: X at idx=0
-      // A edits index to 1, syncs -> remote has idx=1
-      // B edits index to 2, syncs -> no conflict, local wins
+    it("Case 17: Both move the same bookmark -> local wins (no conflict for positions)", () => {
+      // Initial: X A B
+      // A moves X between A and B, syncs -> remote has A X B
+      // B moves X to the end, syncs -> no conflict, local wins
+      const at = (title, index) => ({ title, url: `http://${title}.com`, path: ["Toolbar"], index });
 
-      const oldRemoteState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 0 },
-      ];
-      const currentLocalState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 2 },
-      ];
-      const currentRemoteState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 1 },
-      ];
+      const oldRemoteState = [at("X", 0), at("A", 1), at("B", 2)];
+      const currentLocalState = [at("A", 0), at("B", 1), at("X", 2)];
+      const currentRemoteState = [at("A", 0), at("X", 1), at("B", 2)];
 
       const result = calcSyncChanges(
         oldRemoteState,
@@ -698,12 +682,10 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      // Both changed index: local wins, remote gets the local position
-      expect(result.newState).to.have.length(1);
-      expect(result.newState[0].index).to.equal(2);
+      const order = [...result.newState].sort((a, b) => a.index - b.index).map((b) => b.title);
+      expect(order).to.deep.equal(["A", "B", "X"]);
       expect(result.localChanges.updates).to.be.empty;
-      expect(result.remoteChanges.updates).to.have.length(1);
-      expect(result.remoteChanges.updates[0].newBookmark.index).to.equal(2);
+      expect(result.remoteChanges.updates).to.not.be.empty;
     });
 
     it("Case 39: Both edit title differently -> no conflict, both versions exist", () => {
@@ -2006,154 +1988,109 @@ describe("3-State Sync Algorithm", () => {
   // INDEX 3-WAY MERGE (no conflicts, pick winner)
   // ============================================
 
-  describe("Index 3-Way Merge", () => {
-    it("Index: only remote changed -> remote wins", () => {
-      // Baseline: X@5
-      // Local: X@5 (unchanged)
-      // Remote: X@6 (changed)
-      // Result: X@6 (remote wins)
+  describe("Order 3-Way Merge", () => {
+    // A folder with one bookmark per letter, in that order
+    const folder = (letters, path = ["Toolbar"]) =>
+      letters.split("").map((title, index) => ({ title, url: `http://${title}.com`, path, index }));
+    const order = (state, path = ["Toolbar"]) =>
+      state
+        .filter((b) => !b.deleted && b.url && b.path.join("/") === path.join("/"))
+        .sort((a, b) => a.index - b.index)
+        .map((b) => b.title)
+        .join("");
+    const merge = (base, local, remote) => calcSyncChanges(folder(base), local, remote);
 
-      const oldRemoteState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 5 },
-      ];
-      const currentLocalState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 5 },
-      ];
-      const currentRemoteState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 6 },
-      ];
+    it("only WebDAV reordered -> its order arrives here", () => {
+      const result = merge("abcd", folder("abcd"), folder("dabc"));
 
-      const result = calcSyncChanges(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
-
-      // newState should have index 6 (remote wins)
-      const xInNewState = result.newState.find((bm) => bm.title === "X");
-      expect(xInNewState.index).to.equal(6);
-      // localChanges should have update to move from 5 to 6
-      expect(result.localChanges.updates).to.have.lengthOf(1);
-      expect(result.localChanges.updates[0].oldBookmark.index).to.equal(5);
-      expect(result.localChanges.updates[0].newBookmark.index).to.equal(6);
+      expect(order(result.newState)).to.equal("dabc");
+      expect(result.localChanges.updates).to.not.be.empty;
+      expect(result.remoteChanges.updates).to.be.empty;
     });
 
-    it("Index: only local changed -> local wins", () => {
-      // Baseline: X@5
-      // Local: X@4 (changed)
-      // Remote: X@5 (unchanged)
-      // Result: X@4 (local wins)
+    it("only this browser reordered -> its order goes to WebDAV", () => {
+      const result = merge("abcd", folder("bcda"), folder("abcd"));
 
-      const oldRemoteState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 5 },
-      ];
-      const currentLocalState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 4 },
-      ];
-      const currentRemoteState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 5 },
-      ];
-
-      const result = calcSyncChanges(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
-
-      // newState should have index 4 (local wins)
-      const xInNewState = result.newState.find((bm) => bm.title === "X");
-      expect(xInNewState.index).to.equal(4);
-      // remoteChanges should have update to move from 5 to 4
-      expect(result.remoteChanges.updates).to.have.lengthOf(1);
-      expect(result.remoteChanges.updates[0].oldBookmark.index).to.equal(5);
-      expect(result.remoteChanges.updates[0].newBookmark.index).to.equal(4);
+      expect(order(result.newState)).to.equal("bcda");
+      expect(result.localChanges.updates).to.be.empty;
+      expect(result.remoteChanges.updates).to.not.be.empty;
     });
 
-    it("Index: both changed -> local wins (no conflict)", () => {
-      // Baseline: X@5
-      // Local: X@4 (changed)
-      // Remote: X@6 (changed)
-      // Result: X@4 (local wins, no conflict)
+    it("both moved different bookmarks -> both moves are kept", () => {
+      // Here e went to the front, there a went to the end
+      const result = merge("abcde", folder("eabcd"), folder("bcdea"));
 
-      const oldRemoteState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 5 },
-      ];
-      const currentLocalState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 4 },
-      ];
-      const currentRemoteState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 6 },
-      ];
-
-      const result = calcSyncChanges(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
-
-      // No conflict - local wins when both changed
-      // newState should have index 4 (local wins)
-      const xInNewState = result.newState.find((bm) => bm.title === "X");
-      expect(xInNewState.index).to.equal(4);
+      expect(order(result.newState)).to.equal("ebcda");
     });
 
-    it("Index: both same -> no change", () => {
-      // Baseline: X@5
-      // Local: X@6 (changed)
-      // Remote: X@6 (changed to same)
-      // Result: X@6 (both agree)
+    it("both reordered the same way -> no change", () => {
+      const result = merge("abcd", folder("dabc"), folder("dabc"));
 
-      const oldRemoteState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 5 },
-      ];
-      const currentLocalState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 6 },
-      ];
-      const currentRemoteState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 6 },
-      ];
-
-      const result = calcSyncChanges(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
-
+      expect(order(result.newState)).to.equal("dabc");
       expect(result.localChanges.updates).to.be.empty;
       expect(result.remoteChanges.updates).to.be.empty;
-      const xInNewState = result.newState.find((bm) => bm.title === "X");
-      expect(xInNewState.index).to.equal(6);
     });
 
-    it("Index: ping-pong prevention - Machine B accepts Machine A's index", () => {
-      // Machine A changed index from 5 to 4, pushed to remote
-      // Machine B syncs:
-      //   - B's baseline: X@5 (old)
-      //   - B's local: X@5 (B didn't change it)
-      //   - Remote: X@4 (A's change)
-      // Result: B accepts X@4 (remote wins because B didn't change)
+    it("an addition above shifts positions here, but a reorder on WebDAV still arrives", () => {
+      // WebDAV moved c up; here y was added at the top, which shifts all
+      const result = merge("xabc", folder("yxabc"), folder("xcab"));
 
-      const oldRemoteState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 5 },
-      ];
-      const currentLocalState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 5 },
-      ];
-      const currentRemoteState = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], index: 4 },
-      ];
+      expect(order(result.newState)).to.equal("yxcab");
+    });
 
-      const result = calcSyncChanges(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
+    it("a deletion above shifts positions here, but a reorder on WebDAV still arrives", () => {
+      const local = [...folder("abc").map((b, i) => ({ ...b, index: i })), createTombstone(folder("x")[0])];
+      const result = merge("xabc", local, folder("xcab"));
 
-      // B should accept A's index (remote wins)
-      const xInNewState = result.newState.find((bm) => bm.title === "X");
-      expect(xInNewState.index).to.equal(4);
-      // localChanges should have update
-      expect(result.localChanges.updates).to.have.lengthOf(1);
+      expect(order(result.newState)).to.equal("cab");
+    });
+
+    it("an addition here lands after the bookmark it follows here, in WebDAV's order", () => {
+      // WebDAV reversed the folder; here y was put after b
+      const result = merge("abcde", folder("abycde"), folder("edcba"));
+
+      expect(order(result.newState)).to.equal("edcbya");
+    });
+
+    it("a bookmark WebDAV lost without a trace stays at its place here", () => {
+      const result = merge("abc", folder("abc"), folder("ac").map((b, i) => ({ ...b, index: i })));
+
+      expect(order(result.newState)).to.equal("abc");
+    });
+
+    it("with nothing in common, this browser's bookmarks keep their places and WebDAV's follow", () => {
+      // x renamed to y on the other machine, without a tombstone for x
+      const result = merge("x", folder("x"), folder("y"));
+
+      expect(order(result.newState)).to.equal("xy");
+      expect(result.localChanges.updates, "x stays where it is").to.be.empty;
+    });
+
+    it("the same bookmark added on both sides is one entry", () => {
+      const result = merge("a", folder("ab"), folder("ab"));
+
+      expect(result.newState.filter((b) => b.title === "b")).to.have.lengthOf(1);
+    });
+
+    it("an addition at the end here stays at the end", () => {
+      const result = merge("xabc", folder("xabcy"), folder("xcab"));
+
+      expect(order(result.newState)).to.equal("xcaby");
+    });
+
+    it("an addition at the top here stays at the top", () => {
+      const result = merge("abc", folder("yabc"), folder("cba"));
+
+      expect(order(result.newState)).to.equal("ycba");
+    });
+
+    it("positions are counted per folder from 0, so the next sync changes nothing", () => {
+      const first = merge("abcd", folder("abxcd"), folder("dcba"));
+      const next = calcSyncChanges(first.newState, first.newState, first.newState);
+
+      expect(first.newState.filter((b) => !b.deleted).map((b) => b.index).sort()).to.deep.equal([0, 1, 2, 3, 4]);
+      expect(next.localChanges.updates).to.be.empty;
+      expect(next.remoteChanges.updates).to.be.empty;
     });
 
     it("Index: deletion causes shift - no false conflict", () => {

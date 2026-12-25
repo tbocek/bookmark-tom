@@ -16,9 +16,10 @@ function groupChangesForDisplay(changes) {
   let deletions = [...(changes.deletions || [])];
   const updates = [...(changes.updates || [])];
 
-  // Helper to check same title + path (a new url)
+  // Helper to check same title + path (a new url). A bookmark and a folder of
+  // the same name are two things.
   const isSameTitlePath = (a, b) => {
-    if (a.title !== b.title) return false;
+    if (a.title !== b.title || Boolean(a.url) !== Boolean(b.url)) return false;
     const pathA = (a.path || []).join("/");
     const pathB = (b.path || []).join("/");
     return pathA === pathB;
@@ -168,11 +169,7 @@ function rowBase(bookmark, kind, iconName) {
   iconWrap.appendChild(icon(iconName || (bookmark.url ? "bookmark" : "folder")));
 
   const main = el("div", "row-main");
-  const title = el(
-    "div",
-    "row-title",
-    bookmark.title || (bookmark.url ? bookmark.url : "(untitled folder)"),
-  );
+  const title = el("div", "row-title", bookmark.title || bookmark.url || "");
   title.title = bookmark.title || "";
   const meta = el("div", "row-meta");
   main.append(title, meta);
@@ -441,7 +438,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 
     let result;
     try {
-      result = await browser.runtime.sendMessage({ action: "Sync" });
+      result = await browser.runtime.sendMessage({ action: "Sync", id: data?.id });
     } catch (error) {
       result = { success: false, error: error.message };
     }

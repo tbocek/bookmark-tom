@@ -8,6 +8,7 @@ global.browser = {
     get: sinon.stub(),
     getTree: sinon.stub(),
     getChildren: sinon.stub(),
+    getSubTree: sinon.stub(),
     search: sinon.stub(),
     remove: sinon.stub(),
     removeTree: sinon.stub(),
@@ -56,6 +57,7 @@ global.browser = {
     query: sinon.stub().resolves([]),
     remove: sinon.stub().resolves(),
     get: sinon.stub().resolves(null),
+    reload: sinon.stub().resolves(),
     onRemoved: {
       addListener: sinon.stub(),
     },

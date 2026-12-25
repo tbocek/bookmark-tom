@@ -15,7 +15,6 @@ global.pathStartsWith = syncMod.pathStartsWith;
 global.bookmarksEqual = syncMod.bookmarksEqual;
 global.getActive = syncMod.getActive;
 global.getTombstones = syncMod.getTombstones;
-global.findExact = syncMod.findExact;
 global.isTombstone = syncMod.isTombstone;
 global.isFolder = syncMod.isFolder;
 global.ROOT_FOLDER_NAMES = syncMod.ROOT_FOLDER_NAMES;
@@ -70,7 +69,7 @@ global.locateBookmarkIds = bookmarksMod.locateBookmarkIds;
 // Now load background.js
 const bgMod = loadModule("src/background.js");
 const {
-  shouldKeepTombstone,
+  keptTombstones,
   buildMasterRemoteState,
   needsConfirmation,
   runExclusive,
@@ -155,10 +154,21 @@ describe("Background Module", () => {
   });
 
   // ============================================
-  // shouldKeepTombstone
+  // keptTombstones
   // ============================================
 
-  describe("shouldKeepTombstone()", () => {
+  describe("keptTombstones()", () => {
+    const shouldKeepTombstone = (tombstone, active) =>
+      keptTombstones(active, [tombstone]).length === 1;
+
+    it("keeps one tombstone per bookmark: the first, with its date", () => {
+      const tombstone = (deletedAt) => ({ title: "X", url: "http://x.com", path: ["Toolbar"], deleted: true, deletedAt });
+
+      const kept = keptTombstones([], [tombstone(1)], [tombstone(2), { title: "Y", url: "http://y.com", path: ["Toolbar"] }]);
+
+      expect(kept).to.deep.equal([tombstone(1)]);
+    });
+
     it("removes folder tombstone when folder has active content", () => {
       const tombstone = {
         title: "F",
@@ -487,6 +497,31 @@ describe("Background Module", () => {
       expect(browser.bookmarks.remove.called).to.be.false;
     });
 
+    it("leaves folders without a name alone: they are not copies of each other", async () => {
+      browser.bookmarks.get.resolves([{ id: "n1", title: "", parentId: "toolbar" }]);
+      browser.bookmarks.getChildren.withArgs("toolbar").resolves([
+        { id: "n1", title: "" },
+        { id: "n2", title: "" },
+      ]);
+
+      await removeDuplicateBookmarks("n1");
+
+      expect(browser.bookmarks.move.called, "nothing moved").to.be.false;
+      expect(browser.bookmarks.remove.called, "nothing removed").to.be.false;
+    });
+
+    it("keeps the copy the user just put there", async () => {
+      browser.bookmarks.get.resolves([{ id: "bm2", title: "X", url: "http://x.com", parentId: "toolbar" }]);
+      browser.bookmarks.getChildren.resolves([
+        { id: "bm1", title: "X", url: "http://x.com" },
+        { id: "bm2", title: "X", url: "http://x.com" },
+      ]);
+
+      await removeDuplicateBookmarks("bm2");
+
+      expect(browser.bookmarks.remove.calledOnceWith("bm1")).to.be.true;
+    });
+
     it("handles bookmark not found gracefully", async () => {
       browser.bookmarks.get.rejects(new Error("Not found"));
 
@@ -789,17 +824,14 @@ describe("Background Module", () => {
       // The page was built while remote held only the Toolbar folder and
       // wants to insert Y locally. Since then another machine pushed X.
       const staleRemote = snapshot.slice(0, 2);
-      await displayConfirmationPage(
-        {
-          localChanges: {
-            ...noChanges,
-            insertions: [{ title: "Y", url: "http://y.com", path: ["Toolbar"], index: 1 }],
-          },
-          remoteChanges: noChanges,
+      await displayConfirmationPage({
+        localChanges: {
+          ...noChanges,
+          insertions: [{ title: "Y", url: "http://y.com", path: ["Toolbar"], index: 1 }],
         },
-        
-        staleRemote,
-      );
+        remoteChanges: noChanges,
+        remoteBookmarks: staleRemote,
+      });
       serveReads(snapshot);
 
       await handleSync(config);
@@ -811,11 +843,7 @@ describe("Background Module", () => {
     });
 
     it("Proceed writes to WebDAV when the remote is unchanged", async () => {
-      await displayConfirmationPage(
-        { localChanges: noChanges, remoteChanges: noChanges },
-        
-        snapshot,
-      );
+      await displayConfirmationPage({ localChanges: noChanges, remoteChanges: noChanges, remoteBookmarks: snapshot });
       serveReads(snapshot);
 
       await handleSync(config);
@@ -1403,6 +1431,43 @@ describe("Background Module", () => {
       ]);
     }
 
+    it("the sync after a bookmark change asks with a notification, not a tab", async () => {
+      // Another machine deleted X: removing it here needs confirmation
+      browser.bookmarks.getTree.resolves([
+        { id: "root", title: "", children: [{ id: "tb", title: "Toolbar", index: 0, children: [node("X", 0), node("Y", 1)] }] },
+      ]);
+      serve([root, toolbar, { ...entry("X", 0), deleted: true, deletedAt: 1 }]);
+      browser.storage.sync.get.resolves({ webdavUrl: config.url });
+      browser.notifications.create.reset();
+      browser.notifications.create.resolves();
+
+      await userChange("y", {});
+      clock.tick(1000);
+      await new Promise((resolve) => setImmediate(resolve));
+      await runExclusive(() => {});
+
+      expect(messages().some((m) => m.includes("waiting for your confirmation"))).to.be.true;
+      expect(browser.notifications.create.called, "notification").to.be.true;
+      expect(browser.tabs.create.called, "no tab").to.be.false;
+    });
+
+    it("a change during the local apply stops it, so that nothing undoes the change", async () => {
+      browser.bookmarks.getTree.resolves([
+        { id: "root", title: "", children: [{ id: "tb", title: "Toolbar", index: 0, children: [node("X", 0)] }] },
+      ]);
+      serve([root, toolbar, entry("X", 0), entry("Y", 1), entry("Z", 2)]);
+      browser.bookmarks.create.resetHistory();
+      browser.bookmarks.create.callsFake(async (props) => {
+        userChange("x", {}); // the user edits a bookmark right after the first one arrives
+        return { id: props.title.toLowerCase(), ...props };
+      });
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(browser.bookmarks.create.calledOnce, "Z not added after the change").to.be.true;
+      expect(putCalls(), "nothing written").to.be.empty;
+    });
+
     it("a change before the local apply stops the sync before it touches anything", async () => {
       pushY();
       serve(base, (n) => n === 2 && userChange("y", {}));
@@ -1621,17 +1686,16 @@ describe("Background Module", () => {
     });
   });
 
-  describe("applySync() restoring what is pushed", () => {
+  describe("applySync() when the write is refused", () => {
     const config = { url: "http://dav/bm.json", username: "u", password: "p" };
     const none = { insertions: [], deletions: [], updates: [] };
     const base = [
       { title: "", path: [] },
       { title: "Toolbar", index: 0, path: [] },
     ];
-    const w = { title: "W", url: "http://w.com", path: ["Toolbar"], index: 0 };
     const v = { title: "V", url: "http://v.com", path: ["Toolbar"], index: 1, deleted: true, deletedAt: 1 };
 
-    it("restores a pushed bookmark that is missing here, and keeps the local tombstones when the write is refused", async () => {
+    it("keeps the local tombstones", async () => {
       browser.bookmarks.getTree.resolves([
         { id: "root", title: "", children: [{ id: "tb", title: "Toolbar", index: 0, children: [] }] },
       ]);
@@ -1649,16 +1713,15 @@ describe("Background Module", () => {
       try {
         await applySync(config, {
           localChanges: none,
-          remoteChanges: { ...none, insertions: [w] },
+          remoteChanges: none,
           remoteBookmarks: base,
-          pendingNewState: [...base, w, v],
+          pendingNewState: [...base, v],
         });
       } catch (e) {
         error = e;
       }
 
       expect(error && error.remoteChanged, String(error)).to.be.true;
-      expect(browser.bookmarks.create.calledWithMatch({ parentId: "tb", title: "W", url: "http://w.com" })).to.be.true;
       const tombstoneWrites = browser.storage.local.set.getCalls().filter((c) => "tombstones" in c.args[0]);
       expect(tombstoneWrites, "local tombstones untouched").to.be.empty;
     });
@@ -1677,7 +1740,7 @@ describe("Background Module", () => {
 
       browser.tabs.query.callsFake(async (q) => (q.url ? [] : [{ id: 7 }]));
       browser.tabs.create.resolves({ id: 1 });
-      await displayConfirmationPage({ localChanges: {}, remoteChanges: {} }, []);
+      await displayConfirmationPage({ localChanges: {}, remoteChanges: {}, remoteBookmarks: [] });
       browser.tabs.remove.resetHistory();
       browser.tabs.update.resetHistory();
     });
@@ -1731,11 +1794,27 @@ describe("Background Module", () => {
     });
 
     const showPage = () =>
-      displayConfirmationPage(
-        { localChanges: noChanges, remoteChanges: noChanges },
-        
-        snapshot,
-      );
+      displayConfirmationPage({ localChanges: noChanges, remoteChanges: noChanges, remoteBookmarks: snapshot });
+
+    it("applies only the changes its page shows: a page with older ones is reloaded", async () => {
+      const onMessage = browser.runtime.onMessage.addListener.lastCall.args[0];
+      browser.storage.sync.get.resolves({ webdavUrl: config.url });
+      browser.tabs.reload.resetHistory();
+      await showPage();
+      const shown = await onMessage({ command: "getConfirmationData" }, {});
+      await showPage(); // a newer sync replaces the changes before the click
+
+      const result = await onMessage({ action: "Sync", id: shown.id }, { tab: { id: 7 } });
+
+      expect(result).to.include({ success: false, resynced: true });
+      expect(putCalls(), "nothing applied").to.be.empty;
+      expect(browser.tabs.reload.calledWith(7), "page shows the newer ones").to.be.true;
+
+      const current = await onMessage({ command: "getConfirmationData" }, {});
+      const applied = await onMessage({ action: "Sync", id: current.id }, { tab: { id: 7 } });
+      expect(applied.success).to.be.true;
+      expect(putCalls()).to.have.lengthOf(1);
+    });
 
     it("a double click applies the changes once", async () => {
       await showPage();
@@ -1751,17 +1830,14 @@ describe("Background Module", () => {
     });
 
     it("after refused changes a second click does not apply them again", async () => {
-      await displayConfirmationPage(
-        {
-          localChanges: {
-            ...noChanges,
-            insertions: [{ title: "Y", url: "http://y.com", path: ["Toolbar"], index: 0 }],
-          },
-          remoteChanges: noChanges,
+      await displayConfirmationPage({
+        localChanges: {
+          ...noChanges,
+          insertions: [{ title: "Y", url: "http://y.com", path: ["Toolbar"], index: 0 }],
         },
-        
-        snapshot,
-      );
+        remoteChanges: noChanges,
+        remoteBookmarks: snapshot,
+      });
       browser.bookmarks.create.rejects(new Error("parentGuid must be a folder"));
 
       const first = await handleSync(config);

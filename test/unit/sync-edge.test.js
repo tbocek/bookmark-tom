@@ -672,7 +672,8 @@ describe("Move detection - edge cases", () => {
           },
         ],
         [
-          { title: "F2", path: ["Toolbar"], index: 1 },
+          // F2 is alone in the toolbar now: position 0, as the sync reads it
+          { title: "F2", path: ["Toolbar"], index: 0 },
           { title: "F1", path: ["Toolbar", "F2"], index: 0 },
           {
             title: "X",

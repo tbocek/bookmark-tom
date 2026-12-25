@@ -469,18 +469,13 @@ async function getLocalBookmarksSnapshot() {
  */
 async function locateBookmarkIds(url, title, pathArray) {
   if (!url) return [];
+  // A full-text search could only add results with another url, which the
+  // check below drops anyway
   let searchResults;
   try {
     searchResults = await browser.bookmarks.search({ url });
-    if (searchResults.length === 0) {
-      searchResults = await browser.bookmarks.search({ query: url });
-    }
-    if (searchResults.length === 0) {
-      searchResults = await browser.bookmarks.search({
-        query: decodeURIComponent(url),
-      });
-    }
   } catch (error) {
+    // Firefox refuses to search by some urls: by title then
     console.error("Error searching by URL:", error);
     if (!title) return [];
     searchResults = await browser.bookmarks.search({ title });
@@ -735,15 +730,17 @@ async function moveBookmark(move, knownId, folders) {
  *
  * @param {Array} delBookmarks - Bookmarks to delete
  * @param {Array} insBookmarks - Bookmarks to insert
- * @param {Array} updates - Bookmark updates
- * @param {Object} [folders] - createFolderIndex(), to share it with other steps
+ * @param {Object} [options]
+ * @param {Object} [options.folders] - createFolderIndex(), to share it with
+ *   other steps
+ * @param {Function} [options.interrupted] - True once the user changed
+ *   bookmarks: stop, so that nothing undoes their change
  * @returns {Promise<Array>} the changes that failed (see applyFailure)
  */
 async function modifyLocalBookmarks(
   delBookmarks,
   insBookmarks,
-  updates = [],
-  folders = createFolderIndex(),
+  { folders = createFolderIndex(), interrupted = () => false } = {},
 ) {
   const failures = [];
   const paired = pairMoves(delBookmarks, insBookmarks);
@@ -758,6 +755,7 @@ async function modifyLocalBookmarks(
     .map((del) => [...del.path, del.title]);
   const evacuatedIds = new Map();
   for (const move of moves) {
+    if (interrupted()) return failures;
     const leavesDeletedFolder = deletedFolderPaths.some((folderPath) =>
       pathStartsWith(move.from.path, folderPath),
     );
@@ -792,6 +790,7 @@ async function modifyLocalBookmarks(
 
   // Delete bookmarks
   for (const delBookmark of sortedDeletions) {
+    if (interrupted()) return failures;
     try {
       const isFolder = !delBookmark.url;
 
@@ -803,19 +802,6 @@ async function modifyLocalBookmarks(
 
       if (isFolder) {
         const folderPath = [...delBookmark.path, delBookmark.title];
-
-        const hasNewInsert = insBookmarks.some((ins) =>
-          pathStartsWith(ins.path, folderPath),
-        );
-        const hasNewUpdate = updates.some((upd) =>
-          pathStartsWith(upd.newBookmark?.path || [], folderPath),
-        );
-
-        // Something still goes into the folder: keep it
-        if (hasNewInsert || hasNewUpdate) {
-          continue;
-        }
-
         const id = await folders.find(folderPath);
         if (!id) {
           console.warn("folder not found", delBookmark);
@@ -862,6 +848,7 @@ async function modifyLocalBookmarks(
   ].sort((a, b) => a.target.index - b.target.index);
 
   for (const { target: insBookmark, move } of steps) {
+    if (interrupted()) return failures;
     try {
       // A move whose bookmark is gone (e.g. its folder was removed) is
       // created at the target instead
@@ -911,9 +898,10 @@ async function removeEmptyFolder(id) {
  *
  * @param {Array} target - The merged state (active entries and tombstones)
  * @param {Object} folders - createFolderIndex()
+ * @param {Function} [interrupted] - See modifyLocalBookmarks
  * @returns {Promise<Array>} the moves that failed (see applyFailure)
  */
-async function arrangeFolders(target, folders) {
+async function arrangeFolders(target, folders, interrupted = () => false) {
   const failures = [];
   const keyOf = (entry) => JSON.stringify([entry.title, entry.url || ""]);
   const byPath = (entries) => {
@@ -932,15 +920,11 @@ async function arrangeFolders(target, folders) {
     const current = (here.get(pathKey) || [])
       .sort((a, b) => a.index - b.index)
       .map(keyOf);
-    const position = new Map(current.map((key, i) => [key, i]));
-    // Equal positions (from two machines) keep the order they have here
+    const present = new Set(current);
     const order = wanted
-      .filter((entry) => position.has(keyOf(entry)))
-      .sort(
-        (a, b) =>
-          a.index - b.index || position.get(keyOf(a)) - position.get(keyOf(b)),
-      )
-      .map(keyOf);
+      .sort((a, b) => a.index - b.index)
+      .map(keyOf)
+      .filter((key) => present.has(key));
     const inOrder = new Set(order);
     if (arraysEqual(order, current.filter((key) => inOrder.has(key)))) continue;
 
@@ -948,6 +932,7 @@ async function arrangeFolders(target, folders) {
     if (!folderId) continue;
     // One position after another: what is before position k is in place
     for (let k = 0; k < order.length; k++) {
+      if (interrupted()) return failures;
       try {
         const children = await browser.bookmarks.getChildren(folderId);
         const node = syncedChildren(children).find(
