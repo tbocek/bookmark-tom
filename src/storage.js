@@ -1,141 +1,7 @@
 /**
  * Storage operations for bookmark sync
- * Handles change log, bookmark ID map, tombstones, and sync state
+ * Handles tombstones, sync state and debug logs
  */
-
-// Import helpers (these will be available when loaded as script)
-// In module context, these would be imported from sync.js
-
-// ============================================
-// BOOKMARK ID MAP
-// ============================================
-
-async function getBookmarkIdMap() {
-  const storage = await browser.storage.local.get(["bookmarkIdMap"]);
-  return storage.bookmarkIdMap || {};
-}
-
-async function saveBookmarkIdMap(bookmarkIdMap) {
-  await browser.storage.local.set({ bookmarkIdMap });
-}
-
-async function initializeBookmarkIdMap() {
-  const bookmarkTreeNodes = await browser.bookmarks.getTree();
-  const bookmarkIdMap = {};
-
-  async function walkTree(nodes, path = []) {
-    for (const node of nodes) {
-      if (node.id) {
-        bookmarkIdMap[node.id] = {
-          title: node.title || "",
-          path: path,
-          url: node.url,
-          index: node.index,
-        };
-      }
-
-      if (node.children) {
-        const childPath = node.title ? [...path, node.title] : path;
-        await walkTree(node.children, childPath);
-      }
-    }
-  }
-
-  await walkTree(bookmarkTreeNodes);
-  await saveBookmarkIdMap(bookmarkIdMap);
-}
-
-/**
- * Update bookmarkIdMap when a local change occurs
- * @param {string} type - 'created', 'changed', 'moved', 'removed'
- * @param {string} bookmarkId - Browser bookmark ID
- * @param {Object} info - Change info from browser event
- * @param {Function} getBookmarkPath - Function to get bookmark path from parentId
- * @param {boolean} syncInProgress - Whether sync is in progress (skip if true)
- */
-async function recordChange(
-  type,
-  bookmarkId,
-  info,
-  getBookmarkPath,
-  syncInProgress,
-) {
-  if (syncInProgress) {
-    return;
-  }
-
-  const bookmarkIdMap = await getBookmarkIdMap();
-
-  switch (type) {
-    case "created": {
-      const path = await getBookmarkPath(info.parentId);
-      bookmarkIdMap[bookmarkId] = {
-        title: info.title,
-        path: path,
-        url: info.url,
-        index: info.index,
-      };
-      break;
-    }
-
-    case "changed": {
-      const oldBookmark = bookmarkIdMap[bookmarkId];
-      if (oldBookmark) {
-        bookmarkIdMap[bookmarkId] = {
-          ...oldBookmark,
-          title: info.title ?? oldBookmark.title,
-          url: info.url ?? oldBookmark.url,
-        };
-      } else {
-        try {
-          const [bm] = await browser.bookmarks.get(bookmarkId);
-          const path = await getBookmarkPath(bm.parentId);
-          bookmarkIdMap[bookmarkId] = {
-            title: bm.title,
-            path: path,
-            url: bm.url,
-            index: bm.index,
-          };
-        } catch (e) {
-          // Can't get bookmark info
-        }
-      }
-      break;
-    }
-
-    case "moved": {
-      const oldBm = bookmarkIdMap[bookmarkId];
-      const newPath = await getBookmarkPath(info.parentId);
-      if (oldBm) {
-        bookmarkIdMap[bookmarkId] = {
-          ...oldBm,
-          path: newPath,
-          index: info.index,
-        };
-      } else {
-        try {
-          const [bm] = await browser.bookmarks.get(bookmarkId);
-          bookmarkIdMap[bookmarkId] = {
-            title: bm.title,
-            path: newPath,
-            url: bm.url,
-            index: info.index,
-          };
-        } catch (e) {
-          // Can't get bookmark info
-        }
-      }
-      break;
-    }
-
-    case "removed": {
-      delete bookmarkIdMap[bookmarkId];
-      break;
-    }
-  }
-
-  await saveBookmarkIdMap(bookmarkIdMap);
-}
 
 // ============================================
 // TOMBSTONES
@@ -151,17 +17,18 @@ async function saveLocalTombstones(tombstones) {
 }
 
 /**
- * Add a local tombstone
- * @param {Object} bookmark - Bookmark to create tombstone for
- * @param {Function} createTombstone - Function to create tombstone object
- * @param {Function} match3of4 - Function to check 3-of-4 match
+ * Add tombstones to local storage in one write, skipping those already there
+ * @param {Array} newTombstones - Tombstone objects (createTombstone)
+ * @param {Function} matches - Function to check whether two entries match
  */
-async function addLocalTombstone(bookmark, createTombstone, match3of4) {
+async function addLocalTombstones(newTombstones, matches) {
+  if (newTombstones.length === 0) return;
   const tombstones = await getLocalTombstones();
-  const exists = tombstones.some((t) => match3of4(bookmark, t));
-  if (!exists) {
-    tombstones.push(createTombstone(bookmark));
-    await saveLocalTombstones(tombstones);
+  const missing = newTombstones.filter(
+    (tombstone) => !tombstones.some((t) => matches(tombstone, t)),
+  );
+  if (missing.length > 0) {
+    await saveLocalTombstones([...tombstones, ...missing]);
   }
 }
 
@@ -251,13 +118,9 @@ async function getDebugLogs() {
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
-    getBookmarkIdMap,
-    saveBookmarkIdMap,
-    initializeBookmarkIdMap,
-    recordChange,
     getLocalTombstones,
     saveLocalTombstones,
-    addLocalTombstone,
+    addLocalTombstones,
     addLocalTombstoneDirectly,
     removeLocalTombstonesForPath,
     getLastSyncedState,
@@ -269,13 +132,9 @@ if (typeof module !== "undefined" && module.exports) {
 
 // For eval-based loading in tests
 ({
-  getBookmarkIdMap,
-  saveBookmarkIdMap,
-  initializeBookmarkIdMap,
-  recordChange,
   getLocalTombstones,
   saveLocalTombstones,
-  addLocalTombstone,
+  addLocalTombstones,
   addLocalTombstoneDirectly,
   removeLocalTombstonesForPath,
   getLastSyncedState,

@@ -6,7 +6,6 @@ const filePath = path.join(process.cwd(), "src/sync.js");
 const code = fs.readFileSync(filePath, "utf-8");
 const moduleExports = eval(code);
 const calcSyncChanges = moduleExports.calcSyncChanges;
-const detectFolderConflicts = moduleExports.detectFolderConflicts;
 const createTombstone = moduleExports.createTombstone;
 const calcMove = moduleExports.calcMove;
 
@@ -44,7 +43,6 @@ describe("3-State Sync Algorithm", () => {
 
       expect(result.localChanges.insertions).to.have.lengthOf(1);
       expect(result.localChanges.insertions[0].title).to.equal("X");
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 2: A deletes X, B deletes X", () => {
@@ -77,7 +75,6 @@ describe("3-State Sync Algorithm", () => {
 
       expect(result.localChanges.deletions).to.have.lengthOf(1);
       expect(result.localChanges.deletions[0].title).to.equal("X");
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 3: A moves X from F1 to F2, B moves X to F2", () => {
@@ -123,7 +120,6 @@ describe("3-State Sync Algorithm", () => {
         result.localChanges.deletions.some((d) => d.path.includes("F1")) &&
         result.localChanges.insertions.some((i) => i.path.includes("F2"));
       expect(hasUpdate || hasDeleteAndInsert).to.be.true;
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 4: A renames X to Y, B renames X to Y", () => {
@@ -147,7 +143,6 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      expect(result.conflicts).to.be.empty;
       // Should have update to change title
       const hasUpdate = result.localChanges.updates.some(
         (u) => u.new.title === "Y",
@@ -179,7 +174,6 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -211,7 +205,6 @@ describe("3-State Sync Algorithm", () => {
       // No local changes needed
       expect(result.localChanges.insertions).to.be.empty;
       expect(result.localChanges.deletions).to.be.empty;
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 46: Remote has new item, baseline and local empty -> insert locally", () => {
@@ -237,7 +230,6 @@ describe("3-State Sync Algorithm", () => {
       // No remote changes needed
       expect(result.remoteChanges.insertions).to.be.empty;
       expect(result.remoteChanges.deletions).to.be.empty;
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -268,7 +260,6 @@ describe("3-State Sync Algorithm", () => {
       expect(result.localChanges.insertions).to.be.empty;
       expect(result.localChanges.deletions).to.be.empty;
       expect(result.remoteChanges.insertions).to.be.empty;
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 7: A adds X, B adds Y, both exist", () => {
@@ -294,7 +285,6 @@ describe("3-State Sync Algorithm", () => {
       expect(result.localChanges.insertions[0].title).to.equal("X");
       expect(result.remoteChanges.insertions).to.have.lengthOf(1);
       expect(result.remoteChanges.insertions[0].title).to.equal("Y");
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 8: Both add X with different urls, conflict", () => {
@@ -320,8 +310,7 @@ describe("3-State Sync Algorithm", () => {
       // For now, 3-of-4 matching means they're considered "same" bookmark
       // So this is actually an edit conflict (both changed url from nothing)
       expect(
-        result.conflicts.length +
-          result.localChanges.insertions.length +
+        result.localChanges.insertions.length +
           result.remoteChanges.insertions.length,
       ).to.be.greaterThan(0);
     });
@@ -369,7 +358,6 @@ describe("3-State Sync Algorithm", () => {
 
       expect(result.localChanges.insertions).to.be.empty;
       expect(result.localChanges.deletions).to.be.empty;
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -417,7 +405,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // No conflict - both deleted X, X-edited is a local addition
-      expect(result.conflicts).to.be.empty;
       // X-edited pushed to remote
       expect(
         result.remoteChanges.insertions.some((i) => i.title === "X-edited"),
@@ -463,7 +450,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // No conflict - both deleted X, X-new is a remote addition
-      expect(result.conflicts).to.be.empty;
       // X-new inserted locally
       expect(result.localChanges.insertions.some((i) => i.title === "X-new")).to
         .be.true;
@@ -508,7 +494,6 @@ describe("3-State Sync Algorithm", () => {
 
       // With 3-of-3: local X (idx=1) matches baseline X and remote tombstone
       // Result: X is deleted (remote deletion wins)
-      expect(result.conflicts).to.be.empty;
       // X deleted locally
       expect(result.localChanges.deletions.some((d) => d.title === "X")).to.be
         .true;
@@ -553,7 +538,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // With 3-of-3: X at /A deleted (both have tombstone), X at /B is new (pushed)
-      expect(result.conflicts).to.be.empty;
       // X at /B pushed to remote
       expect(
         result.remoteChanges.insertions.some(
@@ -607,7 +591,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // With 3-of-3: X at F1 deleted, X at F2 is new (pushed)
-      expect(result.conflicts).to.be.empty;
       // X at F2 pushed to remote
       expect(
         result.remoteChanges.insertions.some(
@@ -664,7 +647,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // With 3-of-3: no conflict, both "A" and "B" exist as separate bookmarks
-      expect(result.conflicts).to.be.empty;
       // "A" inserted locally
       expect(result.localChanges.insertions.some((i) => i.title === "A")).to.be
         .true;
@@ -695,7 +677,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // Different attributes changed - should merge without conflict
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 17: Both edit index -> local wins (no conflict for index)", () => {
@@ -719,10 +700,12 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      // Both changed index - this is typically a conflict unless we special-case index
-      // For simplicity, treat as conflict or let local win
-      // Current implementation: conflict for same attribute
-      expect(result.conflicts.length).to.be.lessThanOrEqual(1);
+      // Both changed index: local wins, remote gets the local position
+      expect(result.newState).to.have.length(1);
+      expect(result.newState[0].index).to.equal(2);
+      expect(result.localChanges.updates).to.be.empty;
+      expect(result.remoteChanges.updates).to.have.length(1);
+      expect(result.remoteChanges.updates[0].newBookmark.index).to.equal(2);
     });
 
     it("Case 39: Both edit title differently -> no conflict, both versions exist", () => {
@@ -767,7 +750,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // With 3-of-3: no conflict, both exist as separate bookmarks
-      expect(result.conflicts).to.be.empty;
       // "f5" inserted locally
       expect(result.localChanges.insertions.some((i) => i.title === "f5")).to.be
         .true;
@@ -831,7 +813,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // With 3-of-3: no conflict, X exists in both F2 and F3
-      expect(result.conflicts).to.be.empty;
       // X at F2 inserted locally
       expect(
         result.localChanges.insertions.some(
@@ -892,7 +873,6 @@ describe("3-State Sync Algorithm", () => {
       // Both moved to same place - no changes needed
       expect(result.localChanges.insertions).to.be.empty;
       expect(result.localChanges.deletions).to.be.empty;
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -940,7 +920,6 @@ describe("3-State Sync Algorithm", () => {
 
       // B should delete F and Y
       expect(result.localChanges.deletions).to.have.lengthOf(2);
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 21: A deletes F with Y, B adds Z to F -> NOT conflict, Z pushed, Y deleted, F survives", () => {
@@ -977,11 +956,6 @@ describe("3-State Sync Algorithm", () => {
         },
       ];
 
-      const folderConflicts = detectFolderConflicts(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
 
       const result = calcSyncChanges(
         oldRemoteState,
@@ -990,8 +964,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // No conflict
-      expect(folderConflicts).to.be.empty;
-      expect(result.conflicts).to.be.empty;
 
       // Z pushed to remote
       expect(result.remoteChanges.insertions.some((i) => i.title === "Z")).to.be
@@ -1026,11 +998,6 @@ describe("3-State Sync Algorithm", () => {
         },
       ];
 
-      const folderConflicts = detectFolderConflicts(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
 
       const result = calcSyncChanges(
         oldRemoteState,
@@ -1039,8 +1006,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // No conflict
-      expect(folderConflicts).to.be.empty;
-      expect(result.conflicts).to.be.empty;
 
       // Y pushed to remote
       expect(result.remoteChanges.insertions.some((i) => i.title === "Y")).to.be
@@ -1075,7 +1040,6 @@ describe("3-State Sync Algorithm", () => {
 
       expect(result.localChanges.deletions).to.have.lengthOf(1);
       expect(result.localChanges.deletions[0].title).to.equal("F");
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 24: B deletes empty F -> remote gets tombstone", () => {
@@ -1104,7 +1068,6 @@ describe("3-State Sync Algorithm", () => {
       // B deleted F, should push deletion to remote
       expect(result.remoteChanges.deletions).to.have.lengthOf(1);
       expect(result.remoteChanges.deletions[0].title).to.equal("F");
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 25: A moves X into F, B deletes empty F -> NOT conflict, B gets F and X", () => {
@@ -1140,11 +1103,6 @@ describe("3-State Sync Algorithm", () => {
         movedXTombstone, // tombstone for X at old location
       ];
 
-      const folderConflicts = detectFolderConflicts(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
 
       const result = calcSyncChanges(
         oldRemoteState,
@@ -1153,8 +1111,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // No folder conflict - remote has X in F, B gets it
-      expect(folderConflicts).to.be.empty;
-      expect(result.conflicts).to.be.empty;
 
       // X inside F inserted locally (A moved X into F)
       expect(
@@ -1209,7 +1165,6 @@ describe("3-State Sync Algorithm", () => {
 
       // B deleted F+Y, should push tombstones to remote
       expect(result.remoteChanges.deletions).to.have.lengthOf(2);
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -1276,7 +1231,6 @@ describe("3-State Sync Algorithm", () => {
 
       // B should delete all
       expect(result.localChanges.deletions).to.have.lengthOf(3);
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 28: A deletes F1 containing F2/X, B adds Y to F2 -> NOT conflict, Y pushed, X deleted, folders survive", () => {
@@ -1337,11 +1291,6 @@ describe("3-State Sync Algorithm", () => {
         },
       ];
 
-      const folderConflicts = detectFolderConflicts(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
 
       const result = calcSyncChanges(
         oldRemoteState,
@@ -1350,8 +1299,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // No conflict
-      expect(folderConflicts).to.be.empty;
-      expect(result.conflicts).to.be.empty;
 
       // Y pushed to remote
       expect(result.remoteChanges.insertions.some((i) => i.title === "Y")).to.be
@@ -1446,15 +1393,8 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      const folderConflicts = detectFolderConflicts(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
 
       // Should NOT be a conflict - new content means folder survives
-      expect(folderConflicts).to.be.empty;
-      expect(result.conflicts).to.be.empty;
 
       // c should be pushed to remote
       expect(result.remoteChanges.insertions.some((i) => i.title === "c")).to.be
@@ -1482,14 +1422,8 @@ describe("3-State Sync Algorithm", () => {
         },
       ];
 
-      const folderConflicts = detectFolderConflicts(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
 
       // Should NOT be a conflict
-      expect(folderConflicts).to.be.empty;
     });
   });
 
@@ -1540,15 +1474,8 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      const folderConflicts = detectFolderConflicts(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
 
       // No conflict - new content c,d means folder survives
-      expect(folderConflicts).to.be.empty;
-      expect(result.conflicts).to.be.empty;
 
       // c and d should be inserted locally (new content from A)
       // (background.js will recreate X folder when inserting c,d)
@@ -1600,15 +1527,8 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      const folderConflicts = detectFolderConflicts(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
 
       // No conflict - A moved c into F, B should accept the move
-      expect(folderConflicts).to.be.empty;
-      expect(result.conflicts).to.be.empty;
 
       // c should be inserted at new path (inside F)
       expect(
@@ -1701,15 +1621,8 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      const folderConflicts = detectFolderConflicts(
-        oldRemoteState,
-        currentLocalState,
-        currentRemoteState,
-      );
 
       // No conflict - A moved c into F, B should accept the move
-      expect(folderConflicts).to.be.empty;
-      expect(result.conflicts).to.be.empty;
 
       // c should be inserted at new path (inside F)
       expect(
@@ -1778,7 +1691,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // No conflict - A moved d into F, this is new content, F survives
-      expect(result.conflicts).to.be.empty;
 
       // d should be pushed to remote inside F
       expect(
@@ -1835,7 +1747,6 @@ describe("3-State Sync Algorithm", () => {
       // Should NOT be a conflict - B didn't edit F, just the index shifted
       // 3-of-4 match: title ✓, url ✓ (both empty), path ✓, index ✗
       // The folder should be deleted, and "f" should be pushed to remote
-      expect(result.conflicts).to.be.empty;
       expect(result.localChanges.deletions).to.have.lengthOf(1);
       expect(result.localChanges.deletions[0].title).to.equal("F");
       expect(result.remoteChanges.insertions).to.have.lengthOf(1);
@@ -1873,7 +1784,6 @@ describe("3-State Sync Algorithm", () => {
 
       // 3-of-4 match: title ✓, url ✓, path ✓, index ✗ -> still a match
       // Should NOT conflict, just delete X
-      expect(result.conflicts).to.be.empty;
       expect(result.localChanges.deletions).to.have.lengthOf(1);
       expect(result.localChanges.deletions[0].title).to.equal("X");
     });
@@ -1908,7 +1818,6 @@ describe("3-State Sync Algorithm", () => {
       expect(result.localChanges.deletions).to.be.empty;
       expect(result.remoteChanges.insertions).to.have.lengthOf(1);
       expect(result.remoteChanges.insertions[0].title).to.equal("X");
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 41: Item in baseline and remote, missing from local (no tombstone) -> remote wins, insert locally", () => {
@@ -1935,7 +1844,6 @@ describe("3-State Sync Algorithm", () => {
       expect(result.localChanges.insertions).to.have.lengthOf(1);
       expect(result.localChanges.insertions[0].title).to.equal("X");
       expect(result.remoteChanges.deletions).to.be.empty;
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 42: Item in baseline, missing from both local and remote (no tombstones) -> stays deleted", () => {
@@ -1960,7 +1868,6 @@ describe("3-State Sync Algorithm", () => {
       expect(result.localChanges.deletions).to.be.empty;
       expect(result.remoteChanges.insertions).to.be.empty;
       expect(result.remoteChanges.deletions).to.be.empty;
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 43: Local has tombstone, remote just missing (no tombstone) -> delete wins", () => {
@@ -1998,7 +1905,6 @@ describe("3-State Sync Algorithm", () => {
         (bm) => bm.title === "X" && bm.deleted === true,
       );
       expect(tombstoneInNewState).to.exist;
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 44: Remote has tombstone, local just missing (no tombstone) -> delete wins", () => {
@@ -2038,7 +1944,6 @@ describe("3-State Sync Algorithm", () => {
         (bm) => bm.title === "X" && bm.deleted === true,
       );
       expect(tombstoneInNewState).to.exist;
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -2072,7 +1977,6 @@ describe("3-State Sync Algorithm", () => {
       expect(result.localChanges.deletions).to.be.empty;
       expect(result.remoteChanges.insertions).to.be.empty;
       expect(result.remoteChanges.deletions).to.be.empty;
-      expect(result.conflicts).to.be.empty;
     });
 
     it("Case 30: Second sync after any operation -> stable", () => {
@@ -2097,7 +2001,6 @@ describe("3-State Sync Algorithm", () => {
       expect(result.localChanges.deletions).to.be.empty;
       expect(result.remoteChanges.insertions).to.be.empty;
       expect(result.remoteChanges.deletions).to.be.empty;
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -2128,7 +2031,6 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      expect(result.conflicts).to.be.empty;
       // newState should have index 6 (remote wins)
       const xInNewState = result.newState.find((bm) => bm.title === "X");
       expect(xInNewState.index).to.equal(6);
@@ -2160,7 +2062,6 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      expect(result.conflicts).to.be.empty;
       // newState should have index 4 (local wins)
       const xInNewState = result.newState.find((bm) => bm.title === "X");
       expect(xInNewState.index).to.equal(4);
@@ -2193,7 +2094,6 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // No conflict - local wins when both changed
-      expect(result.conflicts).to.be.empty;
       // newState should have index 4 (local wins)
       const xInNewState = result.newState.find((bm) => bm.title === "X");
       expect(xInNewState.index).to.equal(4);
@@ -2221,7 +2121,6 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      expect(result.conflicts).to.be.empty;
       expect(result.localChanges.updates).to.be.empty;
       expect(result.remoteChanges.updates).to.be.empty;
       const xInNewState = result.newState.find((bm) => bm.title === "X");
@@ -2252,7 +2151,6 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      expect(result.conflicts).to.be.empty;
       // B should accept A's index (remote wins)
       const xInNewState = result.newState.find((bm) => bm.title === "X");
       expect(xInNewState.index).to.equal(4);
@@ -2291,7 +2189,6 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      expect(result.conflicts).to.be.empty;
       // F should be deleted on remote
       expect(result.remoteChanges.deletions).to.have.lengthOf(1);
       expect(result.remoteChanges.deletions[0].title).to.equal("F");

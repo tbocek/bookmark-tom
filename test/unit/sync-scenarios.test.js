@@ -40,7 +40,6 @@ describe("Sync Algorithm - Additional Scenarios", () => {
         [],
       );
       expect(result.remoteChanges.insertions).to.have.lengthOf(1);
-      expect(result.conflicts).to.be.empty;
     });
 
     it("handles undefined currentLocalState", () => {
@@ -50,7 +49,6 @@ describe("Sync Algorithm - Additional Scenarios", () => {
         [{ title: "X", url: "http://x.com", path: ["Toolbar"], index: 0 }],
       );
       expect(result.localChanges.insertions).to.have.lengthOf(1);
-      expect(result.conflicts).to.be.empty;
     });
 
     it("handles all null inputs", () => {
@@ -59,7 +57,6 @@ describe("Sync Algorithm - Additional Scenarios", () => {
       expect(result.localChanges.deletions).to.be.empty;
       expect(result.remoteChanges.insertions).to.be.empty;
       expect(result.remoteChanges.deletions).to.be.empty;
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -130,7 +127,6 @@ describe("Sync Algorithm - Additional Scenarios", () => {
         currentRemoteState,
       );
 
-      expect(result.conflicts).to.be.empty;
       // Y should be inserted locally
       expect(result.localChanges.insertions.some((i) => i.title === "Y")).to.be
         .true;
@@ -187,7 +183,6 @@ describe("Sync Algorithm - Additional Scenarios", () => {
       // X should survive - no deletions
       expect(result.localChanges.deletions).to.be.empty;
       expect(result.remoteChanges.deletions).to.be.empty;
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -224,7 +219,6 @@ describe("Sync Algorithm - Additional Scenarios", () => {
 
       expect(result.remoteChanges.insertions).to.have.lengthOf(1);
       expect(result.remoteChanges.insertions[0].path).to.deep.equal(path);
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -275,7 +269,6 @@ describe("Sync Algorithm - Additional Scenarios", () => {
       expect(result.localChanges.insertions).to.have.lengthOf(10);
       // 25 deletions should be pushed to remote
       expect(result.remoteChanges.deletions).to.have.lengthOf(25);
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -332,7 +325,6 @@ describe("Sync Algorithm - Additional Scenarios", () => {
 
       // Both F and X should be deleted locally
       expect(result.localChanges.deletions).to.have.lengthOf(2);
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -380,7 +372,6 @@ describe("Sync Algorithm - Additional Scenarios", () => {
           (d) => d.title === "X",
         ),
       ).to.be.false;
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -417,7 +408,6 @@ describe("Sync Algorithm - Additional Scenarios", () => {
 
       // Both should be pushed to remote
       expect(result.remoteChanges.insertions).to.have.lengthOf(2);
-      expect(result.conflicts).to.be.empty;
     });
   });
 
@@ -446,7 +436,6 @@ describe("Sync Algorithm - Additional Scenarios", () => {
       expect(result2.localChanges.deletions).to.be.empty;
       expect(result2.remoteChanges.insertions).to.be.empty;
       expect(result2.remoteChanges.deletions).to.be.empty;
-      expect(result2.conflicts).to.be.empty;
     });
   });
 
@@ -461,7 +450,6 @@ describe("Sync Algorithm - Additional Scenarios", () => {
       expect(result.localChanges.deletions).to.be.empty;
       expect(result.remoteChanges.insertions).to.be.empty;
       expect(result.remoteChanges.deletions).to.be.empty;
-      expect(result.conflicts).to.be.empty;
     });
   });
 

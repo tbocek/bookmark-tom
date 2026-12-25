@@ -1,57 +1,75 @@
+@import url("../common.css");
+
 body {
-    font-family: Arial, sans-serif;
-    font-size: 14px;
-    text-align: center;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    margin: 1em;
+    margin: 0;
 }
 
-.container {
+.popup {
     display: flex;
     flex-direction: column;
+    gap: 12px;
+    width: 240px;
+    padding: 12px 14px 14px;
+}
+
+.popup-head {
+    display: flex;
     align-items: center;
-    justify-content: center;
-    position: relative;
+    gap: 10px;
+}
+
+.popup-logo {
+    width: 32px;
+    height: 32px;
+    flex: none;
+}
+
+.popup-title {
+    flex: 1;
+    font-weight: 650;
 }
 
 #settings-button {
-    position: absolute;
-    top: 0;
-    right: 0;
+    min-height: 0;
+    padding: 6px;
     background: none;
     border: none;
-    cursor: pointer;
-    padding: 4px;
-    color: #666;
-    border-radius: 4px;
+    border-radius: 6px;
 }
 
 #settings-button:hover {
-    background: #f0f0f0;
-    color: #333;
+    background: var(--surface-2);
 }
 
 #settings-button img {
+    display: block;
     width: 18px;
     height: 18px;
 }
 
-.logo {
-    width: 48px;
-    height: 48px;
-    background: url("../icons/logo.svg") no-repeat center center;
-    background-size: contain;
-    margin: 1em;
+#sync-button {
+    width: 100%;
 }
 
 #last-synced {
-    margin: 1em;
-    width: 10em;
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+    overflow-wrap: anywhere;
 }
 
-#sync-button {
-    margin: 1em;
-    width: 10em;
+#last-synced.failed {
+    color: var(--del);
+}
+
+#sync-failures {
+    margin: 0;
+    padding-left: 16px;
+    font-size: 12px;
+    color: var(--del);
+    overflow-wrap: anywhere;
+}
+
+#sync-failures li + li {
+    margin-top: 4px;
 }

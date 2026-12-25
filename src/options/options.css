@@ -1,75 +1,174 @@
 @import url("../common.css");
 
 body {
-    font-family: Arial, sans-serif;
-    margin: 1em;
-    font-size: medium;
+    margin: 0;
+}
+
+.page {
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 24px 24px 16px;
+}
+
+/* One card per topic */
+.card {
+    margin-bottom: 16px;
+    padding: 16px 18px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+}
+
+.card-warning {
+    border-left: 3px solid var(--warn);
+}
+
+h2 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 0 12px;
+    font-size: 16px;
+    font-weight: 650;
+}
+
+.card > p {
+    margin: 0 0 12px;
+}
+
+.count {
+    padding: 1px 8px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    background: var(--surface-2);
+    border-radius: 999px;
+}
+
+/* Form fields */
+.field {
+    flex: 1 1 220px;
+    min-width: 0;
+    margin-bottom: 12px;
+}
+
+.field-narrow {
+    flex: 0 1 160px;
+}
+
+.field-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 16px;
 }
 
 label {
     display: block;
-    margin-top: 1em;
+    margin-bottom: 4px;
+    font-weight: 600;
 }
 
-input {
-    padding: 0.5em;
-    box-sizing: border-box;
-    border-radius: 8px;
-    border: 1px solid #aaa;
-    font-size: medium;
-}
-
-img {
-    width: 1em;
-    height: 1em;
-}
-
-.success {
-    color: green;
-}
-
-.error {
-    color: red;
-}
-
-.button-text-black {
-    padding: 1em;
-    color: #000;
-}
-
-.container {
-    display: flex;
-    flex-direction: row;
-}
-
-#status {
-    margin-top: 1em;
-}
-
-#save-button {
-    background-color: #28a745;
-}
-
-#test-button {
-    background-color: #007bff;
-}
-
-#clear-tombstones-button {
-    background-color: #dc3545;
-}
-
+input,
 select {
-    padding: 0.5em;
+    box-sizing: border-box;
+    width: 100%;
+    min-height: 2.25rem;
+    padding: 0.4em 0.6em;
+    font: inherit;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
     border-radius: 8px;
-    border: 1px solid #aaa;
-    font-size: medium;
-    margin-right: 1em;
 }
 
-h2 {
-    margin-top: 2em;
+input:focus,
+select:focus {
+    outline: 2px solid var(--primary);
+    outline-offset: -1px;
+    border-color: var(--primary);
 }
 
-#tombstone-count {
-    font-weight: bold;
+input::placeholder {
+    color: var(--muted);
+    opacity: 0.7;
+}
+
+.hint {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+}
+
+/* Button rows */
+.actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.actions select {
+    width: auto;
+}
+
+.actions .link {
+    padding-left: 4px;
+    padding-right: 4px;
+}
+
+.inline-label {
+    display: inline;
+    margin: 0;
+    font-weight: normal;
+}
+
+.page-footer {
+    margin: 8px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+}
+
+/* Result of the last action, kept in view at the bottom of the window */
+.status-area {
+    position: sticky;
+    bottom: 12px;
+    margin-top: 12px;
+}
+
+#status,
+#error {
+    padding: 10px 14px;
+    font-weight: 500;
+    border: 1px solid currentColor;
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+}
+
+/* Opaque in dark mode too, since content scrolls underneath */
+#status {
+    background: color-mix(in srgb, var(--add) 14%, var(--surface));
+}
+
+#error {
+    background: color-mix(in srgb, var(--del) 14%, var(--surface));
+}
+
+#status + #error:not(:empty) {
+    margin-top: 8px;
+}
+
+#status:empty,
+#error:empty {
+    display: none;
+}
+
+@media (max-width: 480px) {
+    .page {
+        padding: 16px 12px;
+    }
+
+    .push-right {
+        display: none;
+    }
 }

@@ -364,7 +364,6 @@ describe("Move detection - edge cases", () => {
       );
       report("scenario 4: both sides moved differently", result);
 
-      expect(result.conflicts, "conflicts").to.be.empty;
       expect(
         result.localChanges.insertions.some(
           (i) => i.title === "X" && i.path.includes("F2"),
@@ -763,6 +762,104 @@ describe("Move detection - edge cases", () => {
           },
         ],
       );
+    });
+  });
+
+  // ============================================
+  // REMOTE MOVED WITHOUT TOMBSTONE (stale machine)
+  // ============================================
+
+  describe("Remote moved without a tombstone - stale machine syncs", () => {
+    // A machine that has not synced for a while still has X at its old place.
+    // Meanwhile another machine moved X, and the tombstone for the old place is
+    // gone (cleared via "Clear Tombstones", or the move was never recorded).
+    // This is the mirror of sync-order Scenario 2 (local moved, no tombstone).
+    const folders = () => [
+      { title: "P", path: ["Toolbar"], index: 0 },
+      { title: "Q", path: ["Toolbar"], index: 1 },
+    ];
+    const x = (folder) => ({
+      title: "X",
+      url: "http://x.com",
+      path: ["Toolbar", folder],
+      index: 0,
+    });
+
+    it("Scenario 9: stale machine follows the move instead of pushing a duplicate", () => {
+      const oldRemoteState = [...folders(), x("P")];
+      const currentLocalState = [...folders(), x("P")];
+      const currentRemoteState = [...folders(), x("Q")];
+
+      const result = calcSyncChanges(
+        oldRemoteState,
+        currentLocalState,
+        currentRemoteState,
+      );
+      report("scenario 9: remote moved, no tombstone", result);
+
+      expect(
+        result.remoteChanges.insertions,
+        "nothing pushed back to remote",
+      ).to.be.empty;
+      expect(result.remoteChanges.deletions, "remote deletions").to.be.empty;
+      expect(
+        result.localChanges.insertions.map((b) => b.path),
+        "X inserted locally at Q",
+      ).to.deep.equal([["Toolbar", "Q"]]);
+      expect(
+        result.localChanges.deletions.map((b) => b.path),
+        "X removed locally from P",
+      ).to.deep.equal([["Toolbar", "P"]]);
+      expect(
+        active(result.newState).filter((b) => b.title === "X"),
+        "exactly one X",
+      ).to.have.lengthOf(1);
+    });
+
+    it("Scenario 10: remote deleted one of two copies without tombstone - deletion propagates", () => {
+      // Mirror of Scenario 2: the long-standing duplicate lives at P and Q,
+      // remote dropped the P copy without a tombstone. Local must drop it too
+      // rather than push it back.
+      const oldRemoteState = [...folders(), x("P"), x("Q")];
+      const currentLocalState = [...folders(), x("P"), x("Q")];
+      const currentRemoteState = [...folders(), x("Q")];
+
+      const result = calcSyncChanges(
+        oldRemoteState,
+        currentLocalState,
+        currentRemoteState,
+      );
+      report("scenario 10: remote dropped duplicate, no tombstone", result);
+
+      expect(
+        result.remoteChanges.insertions,
+        "the P copy is not pushed back",
+      ).to.be.empty;
+      expect(
+        result.localChanges.deletions.map((b) => b.path),
+        "local drops the P copy",
+      ).to.deep.equal([["Toolbar", "P"]]);
+    });
+
+    it("Scenario 11: remote lost the entry entirely (no copy elsewhere) - local keeps it", () => {
+      // Without a copy under another path there is no move to follow: local
+      // stays authoritative and re-pushes the entry (unchanged behavior).
+      const oldRemoteState = [...folders(), x("P")];
+      const currentLocalState = [...folders(), x("P")];
+      const currentRemoteState = [...folders()];
+
+      const result = calcSyncChanges(
+        oldRemoteState,
+        currentLocalState,
+        currentRemoteState,
+      );
+      report("scenario 11: remote lost entry", result);
+
+      expect(result.localChanges.deletions, "local deletions").to.be.empty;
+      expect(
+        result.remoteChanges.insertions.map((b) => b.path),
+        "X re-pushed at P",
+      ).to.deep.equal([["Toolbar", "P"]]);
     });
   });
 

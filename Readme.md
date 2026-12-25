@@ -58,7 +58,7 @@ As soon as the config is working (make sure you see no errors in the sync popup)
 
 If something is wrong, the error message is shown in this popup. One possible issue is that if the file does not exist, it shows an error message. Thus, the file needs to be added manually.
 
-Once, the webdav folder is setup and the fil exists, synchronization can start. Depending on if it is a local sync or remote sync the following screen is shown:
+Once, the webdav folder is setup and the fil exists, synchronization can start. Changes are applied automatically as long as no bookmark would be removed from this browser and no more than 10 bookmarks change at once. Moves, renamed titles and position changes count as kept. Otherwise a confirmation screen opens. To confirm every change, set "Ask before applying sync changes" to "Always" in the options. Depending on if it is a local sync or remote sync the following screen is shown:
 
 For local changes:
 
@@ -67,6 +67,10 @@ For local changes:
 For remote changes:
 
 ![remote](remote.png)
+
+### This Version Is Master
+
+If a machine wants to push changes you do not want (for example duplicates from a machine that was offline for a long time), you can skip the merge and make one machine the master. Use "This version is master" on the confirmation page, or "Push this version to WebDAV" in the options. Click the button twice to confirm. This overwrites the WebDAV file with the bookmarks of this browser. Anything that only existed on WebDAV is written as a tombstone, so your other machines delete it on their next sync instead of pushing it back.
 
 ## Synchronization Algorithm
 
@@ -310,29 +314,27 @@ Machine A, B, C all start with same bookmarks
 
 ### Preventing Sync Loops
 
-A `syncInProgress` flag prevents recording changes that are triggered by sync operations:
+Firefox reports every bookmark change as an event, also the changes the sync makes itself. The sync registers each change before it makes it (`ownBookmarks` in `bookmarks.js`), and the bookmark listeners take that event out again:
 
 ```javascript
-async function applySyncChangesLocally() {
-  syncInProgress = true;
-  try {
-    // Apply insertions, deletions, updates
-    // Browser fires bookmark events, but they're ignored
-  } finally {
-    syncInProgress = false;
-  }
-}
+await ownBookmarks.create({ parentId, title, url }); // registered, then created
 
-function recordChange(type, bookmarkId, info) {
-  if (syncInProgress) return; // Skip sync-triggered changes
-  // Record actual user changes...
+// listener
+const own = takeOwnEvent("created", id, info);  // true for the sync's own event
+if (!own) {
+  // a change of the user's: record its tombstones, schedule a sync
 }
 ```
 
 This prevents:
 - Sync-applied changes being recorded as new local changes
 - Cascading sync operations
-- Duplicate conflict detection
+
+A change the user makes while a sync applies its changes is still recorded. That sync then writes nothing to WebDAV, and the next sync starts from the new state.
+
+### Folders Without a Name
+
+A path cannot name a folder without a name, so such folders are not synced, nor is anything inside them. Moving a bookmark into one removes it from the sync (and from your other machines); moving it out adds it again.
 
 ## Synchronization Triggers
 

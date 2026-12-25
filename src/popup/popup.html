@@ -1,17 +1,25 @@
 <!doctype html>
 <html>
     <head>
+        <meta charset="utf-8" />
         <link rel="stylesheet" href="popup.css" />
     </head>
     <body>
-        <div class="container">
-            <button id="settings-button" title="Settings">
-                <img src="../icons/settings.svg" alt="Settings" />
+        <main class="popup">
+            <header class="popup-head">
+                <img src="../icons/logo.svg" alt="" class="popup-logo" />
+                <span class="popup-title">Bookmark Saver</span>
+                <button id="settings-button" title="Settings">
+                    <img src="../icons/settings.svg" alt="Settings" />
+                </button>
+            </header>
+            <button id="sync-button" class="primary">
+                <span class="spinner hidden" id="sync-spinner"></span>
+                <span>Sync now</span>
             </button>
-            <img src="../icons/logo.svg" alt="Logo" class="logo" />
-            <button id="sync-button">Sync</button>
             <div id="last-synced">Last synced: Not yet synced</div>
-        </div>
+            <ul id="sync-failures" class="hidden"></ul>
+        </main>
         <script src="popup.js"></script>
     </body>
 </html>

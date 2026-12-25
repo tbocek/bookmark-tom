@@ -131,6 +131,113 @@ function calcMove(oldBookmark) {
   return createTombstone(oldBookmark);
 }
 
+// ============================================
+// ROOT FOLDERS
+// ============================================
+
+/**
+ * Firefox's root folders by their fixed id, with the names the sync uses for
+ * them. Firefox shows these folders under translated names (German:
+ * "Lesezeichen-Symbolleiste"), so paths built from the shown names would
+ * differ between machines in different languages. The sync always uses the
+ * names of an English Firefox, so files written by English machines stay as
+ * they are.
+ */
+const ROOT_FOLDER_NAMES = {
+  menu________: "Bookmarks Menu",
+  toolbar_____: "Bookmarks Toolbar",
+  unfiled_____: "Other Bookmarks",
+  mobile______: "Mobile Bookmarks",
+};
+
+/** The title the sync uses for a bookmark node of the browser. */
+function syncTitle(node) {
+  return Object.hasOwn(ROOT_FOLDER_NAMES, node.id)
+    ? ROOT_FOLDER_NAMES[node.id]
+    : node.title;
+}
+
+/** The fixed id of the root folder the sync calls `title`, or null. */
+function rootFolderId(title) {
+  return (
+    Object.keys(ROOT_FOLDER_NAMES).find((id) => ROOT_FOLDER_NAMES[id] === title) ||
+    null
+  );
+}
+
+/**
+ * Rename the root folders in a state (file, baseline, tombstones) from this
+ * browser's translated names to the names the sync uses. Earlier versions
+ * stored the translated names.
+ *
+ * @param {Array|null} state
+ * @param {Object} translatedToSync - translated name -> sync name, see
+ *   getRootNameMap (empty in an English Firefox)
+ * @returns {Array|null} `state` itself when there is nothing to rename
+ */
+function canonicalizeRootNames(state, translatedToSync) {
+  if (!state || Object.keys(translatedToSync).length === 0) return state;
+  const rename = (name) =>
+    Object.hasOwn(translatedToSync, name) ? translatedToSync[name] : null;
+
+  return state.map((bm) => {
+    const path = bm.path || [];
+    if (path.length > 0 && rename(path[0])) {
+      return { ...bm, path: [rename(path[0]), ...path.slice(1)] };
+    }
+    if (path.length === 0 && !bm.url && rename(bm.title)) {
+      return { ...bm, title: rename(bm.title) };
+    }
+    return bm;
+  });
+}
+
+/**
+ * The position the sync gives root folder `id`, or -1 for other folders.
+ * Firefox numbers the root folders by their place in its database, which
+ * differs between profiles, and root folders cannot be moved. With fixed
+ * positions they never show up as reordered.
+ */
+function rootFolderIndex(id) {
+  return Object.keys(ROOT_FOLDER_NAMES).indexOf(id);
+}
+
+/**
+ * Can `entry` of a stored state exist in this browser the way the sync reads
+ * it? Folders without a name are not synced: a path cannot name them, so
+ * earlier versions put their contents into the folder above (and, under a
+ * root folder, at the top level, where Firefox allows only its root folders).
+ * The entry for the tree root itself (no title, no path) stays.
+ */
+function isSyncableEntry(entry) {
+  const path = entry.path || [];
+  if (path.includes("")) return false;
+  if (!entry.url && entry.title === "" && path.length > 0) return false;
+  if (entry.url && path.length === 0) return false;
+  return true;
+}
+
+/**
+ * Bring a stored state (file, baseline, tombstones) into the form this
+ * version reads the bookmarks in: root folders by their sync names and at
+ * their fixed positions, nothing from folders without a name.
+ *
+ * @param {Array|null} state
+ * @param {Object} translatedToSync - see canonicalizeRootNames
+ * @returns {Array|null}
+ */
+function normalizeStoredState(state, translatedToSync) {
+  if (!state) return state;
+  return canonicalizeRootNames(state, translatedToSync)
+    .filter(isSyncableEntry)
+    .map((entry) => {
+      const isRoot = !entry.url && (entry.path || []).length === 0;
+      const id = isRoot ? rootFolderId(entry.title) : null;
+      if (!id || entry.index === rootFolderIndex(id)) return entry;
+      return { ...entry, index: rootFolderIndex(id) };
+    });
+}
+
 function pathStartsWith(path, folderPath) {
   if (!path || !folderPath) return false;
   if (path.length < folderPath.length) return false;
@@ -333,7 +440,6 @@ function mergeStates(oldState, localState, remoteState) {
   const localTombstones = getTombstones(localState);
   const remoteActive = getActive(remoteState);
   const remoteTombstones = getTombstones(remoteState);
-  const conflicts = [];
 
   const localIdentityIndex = buildIdentityIndex(localActive);
   const remoteIdentityIndex = buildIdentityIndex(remoteActive);
@@ -518,10 +624,17 @@ function mergeStates(oldState, localState, remoteState) {
 
     // Local unchanged, remote missing (no match, no tombstone) -> keep it
     if (localUnchanged && !remoteUnchanged && !remoteDeleted) {
-      // The local copy is authoritative either way: remote either lost the entry
-      // silently or moved it elsewhere, and that move lands as a local addition.
-      newState.push(localUnchanged.current);
-      addedKeys.add(bookmarkKey(localUnchanged.current));
+      if (remoteMovedHere) {
+        // Remote moved it elsewhere without a tombstone (cleared, or the move
+        // was never recorded): the local copy is a stale location and the
+        // remote one takes its place as a remote addition below. Keeping both
+        // would push a duplicate back to remote.
+        addedKeys.add(bookmarkKey(old));
+      } else {
+        // Remote lost the entry silently: the local copy is authoritative.
+        newState.push(localUnchanged.current);
+        addedKeys.add(bookmarkKey(localUnchanged.current));
+      }
       continue;
     }
 
@@ -635,7 +748,7 @@ function mergeStates(oldState, localState, remoteState) {
     addedKeys.add(key);
   }
 
-  return { newState, conflicts };
+  return { newState };
 }
 
 // ============================================
@@ -688,23 +801,6 @@ function protectFoldersWithContent(newState) {
 }
 
 // ============================================
-// FOLDER CONFLICT DETECTION (stub - no longer used)
-// ============================================
-
-/**
- * Detect folder-level conflicts
- * With 4-of-4 matching, folder conflicts are handled by protectFoldersWithContent
- * This function is kept for API compatibility but always returns empty
- */
-function detectFolderConflicts(
-  oldRemoteState,
-  currentLocalState,
-  currentRemoteState,
-) {
-  return [];
-}
-
-// ============================================
 // MAIN SYNC FUNCTION
 // ============================================
 
@@ -717,7 +813,7 @@ function calcSyncChanges(
   currentRemoteState,
 ) {
   // Step 1: Merge to get newState
-  let { newState, conflicts } = mergeStates(
+  let { newState } = mergeStates(
     oldRemoteState || [],
     currentLocalState || [],
     currentRemoteState || [],
@@ -743,7 +839,6 @@ function calcSyncChanges(
   return {
     localChanges,
     remoteChanges,
-    conflicts,
     newState,
   };
 }
@@ -755,7 +850,6 @@ function calcSyncChanges(
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     calcSyncChanges,
-    detectFolderConflicts,
     diffStates,
     mergeStates,
     categorizeChanges,
@@ -775,6 +869,13 @@ if (typeof module !== "undefined" && module.exports) {
     createTombstone,
     calcMove,
     pathStartsWith,
+    ROOT_FOLDER_NAMES,
+    syncTitle,
+    rootFolderId,
+    canonicalizeRootNames,
+    rootFolderIndex,
+    isSyncableEntry,
+    normalizeStoredState,
     getBookmarksInFolder,
     findDifferingAttribute,
   };
@@ -783,7 +884,6 @@ if (typeof module !== "undefined" && module.exports) {
 // For eval-based loading in tests
 ({
   calcSyncChanges,
-  detectFolderConflicts,
   diffStates,
   mergeStates,
   categorizeChanges,
@@ -803,6 +903,13 @@ if (typeof module !== "undefined" && module.exports) {
   createTombstone,
   calcMove,
   pathStartsWith,
+  ROOT_FOLDER_NAMES,
+  syncTitle,
+  rootFolderId,
+  canonicalizeRootNames,
+  rootFolderIndex,
+  isSyncableEntry,
+  normalizeStoredState,
   getBookmarksInFolder,
   findDifferingAttribute,
 });

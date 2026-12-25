@@ -1,26 +1,3 @@
-// Check if two bookmarks match for display grouping purposes
-// This is used to pair insertions/deletions as "updates" in the UI
-function matchForDisplay(a, b) {
-  if (!a || !b) return false;
-
-  const pathA = (a.path || []).join("/");
-  const pathB = (b.path || []).join("/");
-
-  // For display: match by title + path (for folders) or title + url (for bookmarks)
-  // This way, index changes show as "position" updates, not mismatched title changes
-  if (a.title === b.title && pathA === pathB) {
-    // Same title and path - this is an index or URL change
-    return true;
-  }
-
-  if (a.title === b.title && (a.url || "") === (b.url || "")) {
-    // Same title and URL - this is a path or index change (move)
-    return true;
-  }
-
-  return false;
-}
-
 // Find which attribute differs between two bookmarks
 function findChangedAttribute(a, b) {
   if (a.title !== b.title) return "title";
@@ -93,543 +70,346 @@ function groupChangesForDisplay(changes) {
   };
 }
 
+// ============================================
+// Rendering
+// ============================================
+
+// Lists longer than this show only the first SHOWN_WHEN_SHORTENED rows and a
+// "Show all" button. Deletions are always listed in full: they are what the
+// page is for.
+const SECTION_LIMIT = 8;
+const SHOWN_WHEN_SHORTENED = 5;
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const ICON_PATHS = {
+  bookmark: "M7 3.5h10a1 1 0 0 1 1 1V21l-6-3.5L6 21V4.5a1 1 0 0 1 1-1z",
+  folder:
+    "M3.5 6.5a2 2 0 0 1 2-2h3.6l2 2.2h7.4a2 2 0 0 1 2 2v8.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z",
+  reorder: "M8 4v15m0 0-3.5-3.5M8 19l3.5-3.5M16 20V5m0 0-3.5 3.5M16 5l3.5 3.5",
+};
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function icon(name) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("icon");
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute("d", ICON_PATHS[name]);
+  svg.appendChild(path);
+  return svg;
+}
+
+function formatPath(path) {
+  return (path || []).join(" › ") || "(root)";
+}
+
+function plural(count, one, many) {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+const FAILURE_VERBS = {
+  add: "add",
+  delete: "delete",
+  move: "move",
+  change: "change",
+  reorder: "reorder",
+};
+
+/** One local change Firefox refused, as a sentence. */
+function describeFailure(failure) {
+  const verb = FAILURE_VERBS[failure.action] || failure.action;
+  const name = failure.title || failure.url || "(untitled folder)";
+  return `Could not ${verb} "${name}" in ${formatPath(failure.path)}: ${failure.error}`;
+}
+
+/**
+ * A url as text, clickable for web addresses. Links open in a new tab: this
+ * tab holds the pending sync.
+ */
+function urlNode(url) {
+  const isWeb = /^(https?|ftp):/i.test(url);
+  const node = el(isWeb ? "a" : "span", "row-url", url);
+  node.title = url;
+  if (isWeb) {
+    node.href = url;
+    node.target = "_blank";
+    node.rel = "noopener noreferrer";
+  }
+  return node;
+}
+
+/** Row skeleton: icon, title line, meta line (filled by the caller). */
+function rowBase(bookmark, kind, iconName) {
+  const li = el("li", `row row-${kind}`);
+  const iconWrap = el("span", "row-icon");
+  iconWrap.appendChild(icon(iconName || (bookmark.url ? "bookmark" : "folder")));
+
+  const main = el("div", "row-main");
+  const title = el(
+    "div",
+    "row-title",
+    bookmark.title || (bookmark.url ? bookmark.url : "(untitled folder)"),
+  );
+  title.title = bookmark.title || "";
+  const meta = el("div", "row-meta");
+  main.append(title, meta);
+
+  li.append(iconWrap, main);
+  return { li, meta };
+}
+
+function bookmarkRow(kind) {
+  return (bookmark) => {
+    const { li, meta } = rowBase(bookmark, kind);
+    const path = el("span", "row-path", formatPath(bookmark.path));
+    path.title = formatPath(bookmark.path);
+    meta.appendChild(path);
+    if (bookmark.url) meta.appendChild(urlNode(bookmark.url));
+    return li;
+  };
+}
+
+function moveRow(update) {
+  const { li, meta } = rowBase(update.newBookmark, "move");
+  meta.append(
+    el("span", "row-path row-old", formatPath(update.oldBookmark.path)),
+    el("span", "row-arrow", "→"),
+    el("span", "row-path row-new", formatPath(update.newBookmark.path)),
+  );
+  return li;
+}
+
+function changeRow(update) {
+  const { oldBookmark, newBookmark, changedAttribute } = update;
+  const { li, meta } = rowBase(newBookmark, "change");
+  meta.appendChild(el("span", "row-path", formatPath(newBookmark.path)));
+  if (changedAttribute === "url") {
+    const oldUrl = urlNode(oldBookmark.url || "");
+    oldUrl.classList.add("row-old");
+    meta.append(oldUrl, el("span", "row-arrow", "→"), urlNode(newBookmark.url || ""));
+  } else {
+    meta.append(
+      el("span", "row-old", oldBookmark[changedAttribute] ?? ""),
+      el("span", "row-arrow", "→"),
+      el("span", "row-new", newBookmark[changedAttribute] ?? ""),
+    );
+  }
+  return li;
+}
+
+function positionRow(group) {
+  const { li, meta } = rowBase({ title: group.path, url: "" }, "position", "reorder");
+  meta.textContent = plural(group.count, "bookmark reordered", "bookmarks reordered");
+  return li;
+}
+
+/** Position-only updates, one entry per folder. */
+function groupPositions(updates) {
+  const byPath = new Map();
+  for (const update of updates) {
+    const key = formatPath(update.newBookmark.path);
+    byPath.set(key, (byPath.get(key) || 0) + 1);
+  }
+  return [...byPath].map(([path, count]) => ({ path, count }));
+}
+
+/** A collapsible section for one kind of change. */
+function section({ kind, label, hint, items, render, shorten = true }) {
+  const details = el("details", `section section-${kind}`);
+  details.open = true;
+
+  const summary = el("summary");
+  summary.append(
+    el("span", `badge badge-${kind}`, label),
+    el("span", "count", String(items.length)),
+    el("span", "hint", hint),
+  );
+  details.appendChild(summary);
+
+  const list = el("ul", "rows");
+  const shown =
+    shorten && items.length > SECTION_LIMIT ? SHOWN_WHEN_SHORTENED : items.length;
+  items.slice(0, shown).forEach((item) => list.appendChild(render(item)));
+  details.appendChild(list);
+
+  if (shown < items.length) {
+    const more = el("button", "link show-more", `Show all ${items.length}`);
+    more.type = "button";
+    more.addEventListener("click", () => {
+      items.slice(shown).forEach((item) => list.appendChild(render(item)));
+      more.remove();
+    });
+    details.appendChild(more);
+  }
+  return details;
+}
+
+/**
+ * Render all changes for one destination into `container`; removes the
+ * container when there is nothing to show.
+ * @returns {number} number of bookmarks this destination loses
+ */
+function renderGroup(container, { title, subtitle, iconSrc, place, changes }) {
+  const deletions = changes.deletions || [];
+  const insertions = changes.insertions || [];
+  const updates = changes.updates || [];
+  const moves = updates.filter((u) => u.changedAttribute === "path");
+  const edits = updates.filter(
+    (u) => u.changedAttribute === "url" || u.changedAttribute === "title",
+  );
+  const positions = groupPositions(
+    updates.filter((u) => u.changedAttribute === "index"),
+  );
+  const reordered = positions.reduce((sum, p) => sum + p.count, 0);
+
+  if (!deletions.length && !insertions.length && !moves.length && !edits.length && !reordered) {
+    container.remove();
+    return 0;
+  }
+
+  const head = el("div", "group-head");
+  const img = el("img", "direction-icon");
+  img.src = iconSrc;
+  img.alt = "";
+  const titles = el("div", "group-title");
+  titles.append(el("h2", null, title), el("p", "group-subtitle", subtitle));
+  const chips = el("div", "chips");
+  const chip = (kind, text) => chips.appendChild(el("span", `chip chip-${kind}`, text));
+  if (deletions.length) chip("delete", `${deletions.length} deleted`);
+  if (insertions.length) chip("add", `${insertions.length} added`);
+  if (moves.length) chip("move", `${moves.length} moved`);
+  if (edits.length) chip("change", `${edits.length} changed`);
+  if (reordered) chip("position", `${reordered} reordered`);
+  head.append(img, titles, chips);
+  container.appendChild(head);
+
+  if (deletions.length) {
+    container.appendChild(
+      section({
+        kind: "delete",
+        label: "Delete",
+        hint: `removed from ${place}`,
+        items: deletions,
+        render: bookmarkRow("delete"),
+        shorten: false,
+      }),
+    );
+  }
+  if (insertions.length) {
+    container.appendChild(
+      section({
+        kind: "add",
+        label: "Add",
+        hint: `added to ${place}`,
+        items: insertions,
+        render: bookmarkRow("add"),
+      }),
+    );
+  }
+  if (moves.length) {
+    container.appendChild(
+      section({
+        kind: "move",
+        label: "Move",
+        hint: `moved to another folder in ${place}`,
+        items: moves,
+        render: moveRow,
+      }),
+    );
+  }
+  if (edits.length) {
+    container.appendChild(
+      section({
+        kind: "change",
+        label: "Change",
+        hint: `updated in ${place}`,
+        items: edits,
+        render: changeRow,
+      }),
+    );
+  }
+  if (reordered) {
+    container.appendChild(
+      section({
+        kind: "position",
+        label: "Order",
+        hint: "new position within the folder",
+        items: positions,
+        render: positionRow,
+      }),
+    );
+  }
+  return deletions.length;
+}
+
 document.addEventListener("DOMContentLoaded", async function () {
   // Request data from background script via message (not storage)
   const data = await browser.runtime.sendMessage({
     command: "getConfirmationData",
   });
-  let { localChanges, remoteChanges, action, conflicts } = data || {};
+  let { localChanges, remoteChanges } = data || {};
 
-  // DEBUG: Set to true to log confirmation data
-  const debugConfirmation = false;
-  if (debugConfirmation) {
-    console.log("=== DEBUG: CONFIRMATION PAGE ===");
-    console.log("Raw data:", JSON.stringify(data));
-    console.log("localChanges BEFORE:", JSON.stringify(localChanges));
-    console.log("remoteChanges BEFORE:", JSON.stringify(remoteChanges));
-  }
-
-  // Group 3-of-4 matching insert/delete pairs as updates for display
+  // Pair insert/delete of the same bookmark as moves and edits for display
   localChanges = groupChangesForDisplay(localChanges || {});
   remoteChanges = groupChangesForDisplay(remoteChanges || {});
 
-  if (debugConfirmation) {
-    console.log("localChanges AFTER:", JSON.stringify(localChanges));
-    console.log("remoteChanges AFTER:", JSON.stringify(remoteChanges));
-    console.log("=== END DEBUG ===");
-  }
-
-  const insertionsLocalDiv = document.getElementById("insertions-local");
-  const insertionsRemoteDiv = document.getElementById("insertions-remote");
-  const deletionsLocalDiv = document.getElementById("deletions-local");
-  const deletionsRemoteDiv = document.getElementById("deletions-remote");
-  const updatesLocalDiv = document.getElementById("updates-local");
-  const updatesRemoteDiv = document.getElementById("updates-remote");
-  const conflictsDiv = document.getElementById("conflicts");
-  const normalButtons = document.getElementById("normal-buttons");
-  const conflictButtons = document.getElementById("conflict-buttons");
-
+  const actionSummary = document.getElementById("action-summary");
+  const actionError = document.getElementById("action-error");
+  const proceedButton = document.getElementById("confirm-force");
   const spinner1 = document.getElementById("spinner1");
 
-  // Helper to append URL span to a list item
-  function appendUrlSpan(li, url) {
-    const br = document.createElement("br");
-    const span = document.createElement("span");
-    span.classList.add("url");
-    const a = document.createElement("a");
-    a.href = url;
-    a.textContent = url;
-    span.appendChild(a);
-    li.appendChild(br);
-    li.appendChild(span);
-  }
-
-  // Helper to append path span to a list item
-  function appendPathSpan(li, path) {
-    const br = document.createElement("br");
-    const span = document.createElement("span");
-    span.classList.add("path");
-    span.textContent = path.join(" > ");
-    li.appendChild(br);
-    li.appendChild(span);
-  }
-
-  // Create a bookmark list item with optional customizations
-  function createBookmarkListItem(bookmark, options = {}) {
-    const li = document.createElement("li");
-    if (options.className) {
-      li.classList.add(options.className);
-    }
-
-    // Title (bold if specified)
-    if (options.boldTitle) {
-      const titleSpan = document.createElement("strong");
-      titleSpan.textContent = bookmark.title;
-      li.appendChild(titleSpan);
-    } else {
-      li.appendChild(document.createTextNode(bookmark.title));
-    }
-
-    // Custom content after title (e.g., index change indicator)
-    if (options.afterTitle) {
-      li.appendChild(options.afterTitle);
-    }
-
-    // URL
-    if (bookmark.url) {
-      appendUrlSpan(li, bookmark.url);
-    }
-
-    // Path
-    appendPathSpan(li, bookmark.path);
-
-    // Additional content at the end (e.g., conflict details)
-    if (options.appendContent) {
-      li.appendChild(options.appendContent);
-    }
-
-    return li;
-  }
-
-  function createListItem(bookmark) {
-    return createBookmarkListItem(bookmark);
-  }
-
-  function createUpdateListItem(update) {
-    const changeSpan = document.createElement("span");
-    changeSpan.classList.add("change-info");
-
-    const attr = update.changedAttribute;
-    const oldVal = update.oldBookmark[attr];
-    const newVal = update.newBookmark[attr];
-
-    let changeText;
-    if (attr === "path") {
-      changeText = ` (${attr}: ${oldVal.join(" > ")} → ${newVal.join(" > ")})`;
-    } else if (attr === "index") {
-      changeText = ` (position: ${oldVal} → ${newVal})`;
-    } else {
-      changeText = ` (${attr}: ${oldVal} → ${newVal})`;
-    }
-    changeSpan.textContent = changeText;
-
-    return createBookmarkListItem(update.newBookmark, {
-      afterTitle: changeSpan,
-    });
-  }
-
-  // Helper to create a conflict detail row with label and value
-  function createConflictDetail(label, value, suffix = "") {
-    const div = document.createElement("div");
-    div.classList.add("conflict-detail");
-
-    const labelSpan = document.createElement("span");
-    labelSpan.classList.add("conflict-label");
-    labelSpan.textContent = label + ":";
-    div.appendChild(labelSpan);
-
-    div.appendChild(document.createTextNode(" "));
-
-    const valueSpan = document.createElement("span");
-    valueSpan.classList.add("conflict-value");
-    valueSpan.textContent = value;
-    div.appendChild(valueSpan);
-
-    if (suffix) {
-      div.appendChild(document.createTextNode(suffix));
-    }
-
-    return div;
-  }
-
-  // Helper to create a content item row (indented list item)
-  function createContentItem(title) {
-    const itemDiv = document.createElement("div");
-    itemDiv.classList.add("conflict-detail", "conflict-content-item");
-    itemDiv.textContent = "\u00A0\u00A0- " + title;
-    return itemDiv;
-  }
-
-  function createConflictListItem(conflict) {
-    // Handle folder_deleted_remote conflict type (remote deleted folder, local has content)
-    if (conflict.type === "folder_deleted_remote") {
-      const folder = conflict.folder;
-      const folderPath = folder.path || [];
-
-      const detailsDiv = document.createElement("div");
-      detailsDiv.classList.add("conflict-details");
-
-      detailsDiv.appendChild(
-        createConflictDetail(
-          "Folder",
-          folder.title,
-          " at " + (folderPath.join(" > ") || "(root)"),
-        ),
+  /** Show why an action failed, with the refused changes if there are any. */
+  function showActionError(prefix, result) {
+    actionError.replaceChildren(
+      `${prefix}: ${result?.error || "unknown error"}`,
+    );
+    const failures = result?.failures || [];
+    if (failures.length) {
+      const list = el("ul");
+      failures.forEach((failure) =>
+        list.appendChild(el("li", null, describeFailure(failure))),
       );
-      detailsDiv.appendChild(createConflictDetail("Remote", "(deleted)"));
-      detailsDiv.appendChild(
-        createConflictDetail(
-          "Local",
-          conflict.localContent.length + " item(s) inside",
-        ),
-      );
-
-      if (conflict.localContent.length <= 5) {
-        for (const bm of conflict.localContent) {
-          detailsDiv.appendChild(createContentItem(bm.title));
-        }
-      }
-
-      const attrInfo = document.createElement("div");
-      attrInfo.classList.add("conflict-attr");
-      attrInfo.textContent = "(remote deleted folder vs. your local content)";
-      detailsDiv.appendChild(attrInfo);
-
-      return createBookmarkListItem(
-        { title: folder.title, path: folderPath },
-        {
-          className: "conflict-item",
-          boldTitle: true,
-          appendContent: detailsDiv,
-        },
-      );
+      actionError.appendChild(list);
     }
+  }
 
-    // Handle folder_deleted_local conflict type (local deleted folder, remote has content)
-    if (conflict.type === "folder_deleted_local") {
-      const folder = conflict.folder;
-      const folderPath = folder.path || [];
+  const deletedHere = renderGroup(document.getElementById("group-local"), {
+    title: "This browser",
+    subtitle: "Changes coming from WebDAV",
+    iconSrc: "../icons/cloud2machine.svg",
+    place: "this browser",
+    changes: localChanges,
+  });
+  const deletedRemote = renderGroup(document.getElementById("group-remote"), {
+    title: "WebDAV",
+    subtitle: "Your changes going to WebDAV",
+    iconSrc: "../icons/machine2cloud.svg",
+    place: "WebDAV",
+    changes: remoteChanges,
+  });
 
-      const detailsDiv = document.createElement("div");
-      detailsDiv.classList.add("conflict-details");
-
-      detailsDiv.appendChild(
-        createConflictDetail(
-          "Folder",
-          folder.title,
-          " at " + (folderPath.join(" > ") || "(root)"),
-        ),
-      );
-      detailsDiv.appendChild(
-        createConflictDetail("Local", "(you deleted this)"),
-      );
-      detailsDiv.appendChild(
-        createConflictDetail(
-          "Remote",
-          conflict.remoteContent.length + " item(s) inside",
-        ),
-      );
-
-      if (conflict.remoteContent.length <= 5) {
-        for (const bm of conflict.remoteContent) {
-          detailsDiv.appendChild(createContentItem(bm.title));
-        }
-      }
-
-      const attrInfo = document.createElement("div");
-      attrInfo.classList.add("conflict-attr");
-      attrInfo.textContent = "(you deleted folder vs. remote content)";
-      detailsDiv.appendChild(attrInfo);
-
-      return createBookmarkListItem(
-        { title: folder.title, path: folderPath },
-        {
-          className: "conflict-item",
-          boldTitle: true,
-          appendContent: detailsDiv,
-        },
-      );
-    }
-
-    // Handle delete_vs_edit conflict type
-    if (conflict.type === "delete_vs_edit") {
-      const bookmark = conflict.bookmark;
-      const localVersion = conflict.localVersion;
-      const remoteVersion = conflict.remoteVersion;
-
-      const detailsDiv = document.createElement("div");
-      detailsDiv.classList.add("conflict-details");
-
-      if (conflict.localAction === "deleted") {
-        // Local deleted, remote modified
-        detailsDiv.appendChild(createConflictDetail("Local", "(deleted)"));
-        detailsDiv.appendChild(
-          createConflictDetail(
-            "Remote",
-            '"' + (remoteVersion?.title || bookmark.title) + '"',
-          ),
-        );
-      } else {
-        // Local modified, remote deleted
-        detailsDiv.appendChild(
-          createConflictDetail(
-            "Local",
-            '"' + (localVersion?.title || bookmark.title) + '"',
-          ),
-        );
-        detailsDiv.appendChild(createConflictDetail("Remote", "(deleted)"));
-      }
-
-      const attrInfo = document.createElement("div");
-      attrInfo.classList.add("conflict-attr");
-      attrInfo.textContent = "(edit vs. delete conflict)";
-      detailsDiv.appendChild(attrInfo);
-
-      return createBookmarkListItem(
-        { title: bookmark.title, url: bookmark.url, path: bookmark.path },
-        {
-          className: "conflict-item",
-          boldTitle: true,
-          appendContent: detailsDiv,
-        },
-      );
-    }
-
-    // Regular bookmark conflict (edit_conflict, add_conflict)
-    // Handle both old format (local/remote) and new format (localVersion/remoteVersion)
-    const local = conflict.local || conflict.localVersion;
-    const remote = conflict.remote || conflict.remoteVersion;
-    const title =
-      local?.title || remote?.title || conflict.bookmark?.title || "Unknown";
-    const url = local?.url || remote?.url || conflict.bookmark?.url;
-    const path = local?.path || remote?.path || conflict.bookmark?.path || [];
-    const attr = conflict.changedAttribute || conflict.attribute;
-
-    // Build conflict details showing what differs
-    const detailsDiv = document.createElement("div");
-    detailsDiv.classList.add("conflict-details");
-
-    const createDetail = (label, bookmark, highlightAttr) => {
-      const div = document.createElement("div");
-      div.classList.add("conflict-detail");
-      const labelSpan = document.createElement("span");
-      labelSpan.classList.add("conflict-label");
-      labelSpan.textContent = label + ": ";
-      div.appendChild(labelSpan);
-
-      if (bookmark) {
-        let valueText;
-        if (highlightAttr === "path") {
-          valueText = bookmark.path?.join(" > ") || "(root)";
-        } else if (highlightAttr) {
-          valueText = bookmark[highlightAttr] || "(empty)";
-        } else {
-          valueText = `"${bookmark.title}"`;
-        }
-        const valueSpan = document.createElement("span");
-        valueSpan.classList.add("conflict-value");
-        valueSpan.textContent = valueText;
-        div.appendChild(valueSpan);
-      }
-      return div;
-    };
-
-    // Show the changed attribute for both local and remote
-    detailsDiv.appendChild(createDetail("Local", local, attr));
-    detailsDiv.appendChild(createDetail("Remote", remote, attr));
-
-    // Add info about which attribute differs
-    const attrInfo = document.createElement("div");
-    attrInfo.classList.add("conflict-attr");
-    attrInfo.textContent = `(${attr} differs)`;
-    detailsDiv.appendChild(attrInfo);
-
-    return createBookmarkListItem(
-      { title, url, path },
-      {
-        className: "conflict-item",
-        boldTitle: true,
-        appendContent: detailsDiv,
-      },
+  // State the consequence of Proceed next to the button
+  if (!data) {
+    // A tab restored after a browser restart, or one a newer sync replaced
+    proceedButton.disabled = true;
+    actionSummary.textContent =
+      "These changes are out of date. Close this tab; the next sync shows the current ones.";
+  } else if (deletedHere > 0) {
+    actionSummary.append(
+      "Proceed ",
+      el("strong", null, `deletes ${plural(deletedHere, "bookmark", "bookmarks")}`),
+      " from this browser",
+      deletedRemote > 0 ? ` and ${deletedRemote} from WebDAV.` : ".",
     );
-  }
-
-  // Generic section creator with optional icon
-  function createSection(
-    title,
-    items,
-    itemCreator = createListItem,
-    iconSrc = null,
-  ) {
-    const section = document.createElement("div");
-    const h2 = document.createElement("h2");
-
-    if (iconSrc) {
-      const icon = document.createElement("img");
-      icon.src = iconSrc;
-      icon.alt = title;
-      icon.classList.add("direction-icon");
-      h2.appendChild(icon);
-      h2.appendChild(document.createTextNode(" " + title));
-    } else {
-      h2.textContent = title;
-    }
-    section.appendChild(h2);
-
-    const ul = document.createElement("ul");
-    items.forEach((item) => ul.appendChild(itemCreator(item)));
-    section.appendChild(ul);
-
-    return section;
-  }
-
-  // Separate changes by direction
-  // local = from remote to local (cloud2machine)
-  // remote = from local to remote (machine2cloud)
-  const insertionsLocal = localChanges?.insertions || [];
-  const insertionsRemote = remoteChanges?.insertions || [];
-  const deletionsLocal = localChanges?.deletions || [];
-  const deletionsRemote = remoteChanges?.deletions || [];
-  const updatesLocal = localChanges?.updates || [];
-  const updatesRemote = remoteChanges?.updates || [];
-
-  // Group position-only updates by folder path
-  function groupPositionUpdates(updates) {
-    const positionUpdates = updates.filter(
-      (u) => u.changedAttribute === "index",
-    );
-    const otherUpdates = updates.filter((u) => u.changedAttribute !== "index");
-
-    // Group position updates by path
-    const byPath = {};
-    for (const update of positionUpdates) {
-      const pathKey = (update.newBookmark.path || []).join(" > ") || "(root)";
-      if (!byPath[pathKey]) {
-        byPath[pathKey] = [];
-      }
-      byPath[pathKey].push(update);
-    }
-
-    // Convert grouped updates to summary items
-    const groupedItems = Object.entries(byPath).map(([pathKey, items]) => ({
-      type: "position_group",
-      path: pathKey,
-      count: items.length,
-    }));
-
-    return { otherUpdates, groupedItems };
-  }
-
-  function createUpdateItem(update) {
-    // Handle grouped position updates
-    if (update.type === "position_group") {
-      const li = document.createElement("li");
-      const pathSpan = document.createElement("span");
-      pathSpan.classList.add("path");
-      pathSpan.textContent = update.path;
-      li.appendChild(pathSpan);
-
-      const changeSpan = document.createElement("span");
-      changeSpan.classList.add("change-info");
-      changeSpan.textContent = ` (${update.count} position changes)`;
-      li.appendChild(changeSpan);
-
-      return li;
-    }
-
-    const changeSpan = document.createElement("span");
-    changeSpan.classList.add("change-info");
-
-    const attr = update.changedAttribute;
-    const oldVal = update.oldBookmark[attr];
-    const newVal = update.newBookmark[attr];
-
-    let changeText;
-    if (attr === "path") {
-      changeText = ` (${attr}: ${oldVal.join(" > ")} → ${newVal.join(" > ")})`;
-    } else if (attr === "index") {
-      changeText = ` (position: ${oldVal} → ${newVal})`;
-    } else {
-      changeText = ` (${attr}: ${oldVal} → ${newVal})`;
-    }
-    changeSpan.textContent = changeText;
-
-    return createBookmarkListItem(update.newBookmark, {
-      afterTitle: changeSpan,
-    });
-  }
-
-  const cloud2machine = "../icons/cloud2machine.svg";
-  const machine2cloud = "../icons/machine2cloud.svg";
-
-  // Insertions
-  if (insertionsLocal.length > 0) {
-    insertionsLocalDiv.appendChild(
-      createSection("Insert:", insertionsLocal, createListItem, cloud2machine),
-    );
-  } else {
-    insertionsLocalDiv.remove();
-  }
-
-  if (insertionsRemote.length > 0) {
-    insertionsRemoteDiv.appendChild(
-      createSection("Insert:", insertionsRemote, createListItem, machine2cloud),
-    );
-  } else {
-    insertionsRemoteDiv.remove();
-  }
-
-  // Deletions
-  if (deletionsLocal.length > 0) {
-    deletionsLocalDiv.appendChild(
-      createSection("Delete:", deletionsLocal, createListItem, cloud2machine),
-    );
-  } else {
-    deletionsLocalDiv.remove();
-  }
-
-  if (deletionsRemote.length > 0) {
-    deletionsRemoteDiv.appendChild(
-      createSection("Delete:", deletionsRemote, createListItem, machine2cloud),
-    );
-  } else {
-    deletionsRemoteDiv.remove();
-  }
-
-  // Updates - group position changes by folder
-  const { otherUpdates: otherUpdatesLocal, groupedItems: groupedLocal } =
-    groupPositionUpdates(updatesLocal);
-  const { otherUpdates: otherUpdatesRemote, groupedItems: groupedRemote } =
-    groupPositionUpdates(updatesRemote);
-
-  const allUpdatesLocal = [...otherUpdatesLocal, ...groupedLocal];
-  const allUpdatesRemote = [...otherUpdatesRemote, ...groupedRemote];
-
-  if (allUpdatesLocal.length > 0) {
-    updatesLocalDiv.appendChild(
-      createSection(
-        "Update:",
-        allUpdatesLocal,
-        createUpdateItem,
-        cloud2machine,
-      ),
-    );
-  } else {
-    updatesLocalDiv.remove();
-  }
-
-  if (allUpdatesRemote.length > 0) {
-    updatesRemoteDiv.appendChild(
-      createSection(
-        "Update:",
-        allUpdatesRemote,
-        createUpdateItem,
-        machine2cloud,
-      ),
-    );
-  } else {
-    updatesRemoteDiv.remove();
-  }
-
-  if (conflicts && conflicts.length > 0) {
-    conflictsDiv.appendChild(
-      createSection("Conflicts:", conflicts, createConflictListItem),
-    );
-    // Show conflict buttons, hide normal buttons
-    normalButtons.classList.add("display-none");
-    conflictButtons.classList.remove("display-none");
-  } else {
-    conflictsDiv.remove();
+  } else if (deletedRemote > 0) {
+    actionSummary.textContent = `Proceed deletes ${plural(deletedRemote, "bookmark", "bookmarks")} from WebDAV.`;
   }
 
   // Helper to show spinner
@@ -637,39 +417,74 @@ document.addEventListener("DOMContentLoaded", async function () {
     spinner.classList.remove("hidden");
   }
 
-  // Normal action buttons
-  document
-    .getElementById("confirm-force")
-    .addEventListener("click", function () {
-      showSpinner(spinner1);
-      browser.runtime.sendMessage({ action: "Sync" });
-    });
+  // Proceed: one click applies the changes once
+  proceedButton.addEventListener("click", async function () {
+    proceedButton.disabled = true;
+    actionError.replaceChildren();
+    showSpinner(spinner1);
+
+    let result;
+    try {
+      result = await browser.runtime.sendMessage({ action: "Sync" });
+    } catch (error) {
+      result = { success: false, error: error.message };
+    }
+    // On success the background closes this tab; when the changes were out
+    // of date it reloads or closes it with the current ones
+    if (result?.success || result?.resynced) return;
+
+    spinner1.classList.add("hidden");
+    showActionError("Proceed failed", result);
+    // A network or server error can be retried. Out of date or partly
+    // applied changes cannot: the next sync works out what is left.
+    proceedButton.disabled = Boolean(result?.expired || result?.failures?.length);
+  });
 
   document.getElementById("cancel").addEventListener("click", function () {
     browser.runtime.sendMessage({ action: "cancelChanges" });
   });
 
-  // Conflict resolution buttons
-  const spinner4 = document.getElementById("spinner4");
-  const spinner5 = document.getElementById("spinner5");
+  // "This version is master": overwrite WebDAV with this browser's bookmarks.
+  // Destructive for the remote, so the first click only arms the button.
+  const forcePushButton = document.getElementById("force-push-local");
+  const forcePushLabel = forcePushButton.querySelector(".button-text");
+  const spinner7 = document.getElementById("spinner7");
+  const forcePushIdleText = forcePushLabel.textContent;
+  let forcePushDisarm = null;
 
-  document
-    .getElementById("conflict-local")
-    .addEventListener("click", function () {
-      showSpinner(spinner4);
-      browser.runtime.sendMessage({ action: "Conflict-local" });
-    });
+  forcePushButton.addEventListener("click", async function () {
+    if (!forcePushDisarm) {
+      forcePushButton.classList.add("armed");
+      forcePushLabel.textContent = "Click again to overwrite WebDAV";
+      forcePushDisarm = setTimeout(() => {
+        forcePushButton.classList.remove("armed");
+        forcePushLabel.textContent = forcePushIdleText;
+        forcePushDisarm = null;
+      }, 5000);
+      return;
+    }
 
-  document
-    .getElementById("conflict-remote")
-    .addEventListener("click", function () {
-      showSpinner(spinner5);
-      browser.runtime.sendMessage({ action: "Conflict-remote" });
-    });
+    clearTimeout(forcePushDisarm);
+    forcePushDisarm = null;
+    forcePushButton.disabled = true;
+    actionError.replaceChildren();
+    showSpinner(spinner7);
 
-  document
-    .getElementById("conflict-cancel")
-    .addEventListener("click", function () {
-      browser.runtime.sendMessage({ action: "cancelChanges" });
-    });
+    // On success the background normally closes this tab
+    let result;
+    try {
+      result = await browser.runtime.sendMessage({ command: "forcePushLocal" });
+    } catch (error) {
+      result = { success: false, error: error.message };
+    }
+    spinner7.classList.add("hidden");
+    if (result && result.success) {
+      forcePushLabel.textContent = "Pushed - you can close this tab";
+    } else {
+      forcePushButton.disabled = false;
+      forcePushButton.classList.remove("armed");
+      forcePushLabel.textContent = forcePushIdleText;
+      showActionError("Push failed", result);
+    }
+  });
 });

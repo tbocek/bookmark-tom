@@ -8,7 +8,6 @@ const syncMod = loadModule("src/sync.js");
 // Make sync.js functions available globally (as they would be in the browser)
 global.arraysEqual = syncMod.arraysEqual;
 global.calcSyncChanges = syncMod.calcSyncChanges;
-global.detectFolderConflicts = syncMod.detectFolderConflicts;
 global.createTombstone = syncMod.createTombstone;
 global.calcMove = syncMod.calcMove;
 global.pathStartsWith = syncMod.pathStartsWith;
@@ -18,16 +17,18 @@ global.getTombstones = syncMod.getTombstones;
 global.findExact = syncMod.findExact;
 global.isTombstone = syncMod.isTombstone;
 global.isFolder = syncMod.isFolder;
+global.ROOT_FOLDER_NAMES = syncMod.ROOT_FOLDER_NAMES;
+global.syncTitle = syncMod.syncTitle;
+global.rootFolderId = syncMod.rootFolderId;
+global.canonicalizeRootNames = syncMod.canonicalizeRootNames;
+global.rootFolderIndex = syncMod.rootFolderIndex;
+global.normalizeStoredState = syncMod.normalizeStoredState;
 
 // Load storage.js and make functions global
 const storageMod = loadModule("src/storage.js");
-global.getBookmarkIdMap = storageMod.getBookmarkIdMap;
-global.saveBookmarkIdMap = storageMod.saveBookmarkIdMap;
-global.initializeBookmarkIdMap = storageMod.initializeBookmarkIdMap;
-global.recordChange = storageMod.recordChange;
 global.getLocalTombstones = storageMod.getLocalTombstones;
 global.saveLocalTombstones = storageMod.saveLocalTombstones;
-global.addLocalTombstone = storageMod.addLocalTombstone;
+global.addLocalTombstones = storageMod.addLocalTombstones;
 global.addLocalTombstoneDirectly = storageMod.addLocalTombstoneDirectly;
 global.removeLocalTombstonesForPath = storageMod.removeLocalTombstonesForPath;
 global.getLastSyncedState = storageMod.getLastSyncedState;
@@ -39,23 +40,42 @@ global.getDebugLogs = storageMod.getDebugLogs;
 const webdavMod = loadModule("src/webdav.js");
 global.fetchWebDAV = webdavMod.fetchWebDAV;
 global.updateWebDAV = webdavMod.updateWebDAV;
+global.createRemoteChangedError = webdavMod.createRemoteChangedError;
+global.isRemoteUnchanged = webdavMod.isRemoteUnchanged;
+global.updateWebDAVIfUnchanged = webdavMod.updateWebDAVIfUnchanged;
 global.loadConfig = webdavMod.loadConfig;
 
 // Load bookmarks.js and make functions global
 const bookmarksMod = loadModule("src/bookmarks.js");
+global.getRootNameMap = bookmarksMod.getRootNameMap;
 global.getBookmarkPath = bookmarksMod.getBookmarkPath;
 global.retrieveLocalBookmarks = bookmarksMod.retrieveLocalBookmarks;
 global.getLocalBookmarksSnapshot = bookmarksMod.getLocalBookmarksSnapshot;
 global.locateBookmarkId = bookmarksMod.locateBookmarkId;
-global.locateParentId = bookmarksMod.locateParentId;
-global.createFolderPath = bookmarksMod.createFolderPath;
+global.takeOwnEvent = bookmarksMod.takeOwnEvent;
+global.ownBookmarks = bookmarksMod.ownBookmarks;
+global.buildIdMap = bookmarksMod.buildIdMap;
+global.entriesRemovedBy = bookmarksMod.entriesRemovedBy;
+global.updateIdMap = bookmarksMod.updateIdMap;
+global.createFolderIndex = bookmarksMod.createFolderIndex;
+global.ensureLocalBookmark = bookmarksMod.ensureLocalBookmark;
 global.modifyLocalBookmarks = bookmarksMod.modifyLocalBookmarks;
+global.applyFailure = bookmarksMod.applyFailure;
 global.applyLocalUpdates = bookmarksMod.applyLocalUpdates;
 
 // Now load background.js
 const bgMod = loadModule("src/background.js");
 const {
   shouldKeepTombstone,
+  buildMasterRemoteState,
+  needsConfirmation,
+  runExclusive,
+  handleForcePushLocal,
+  handleSync,
+  syncAllBookmarks,
+  loadIdMap,
+  queueBookmarkEvent,
+  displayConfirmationPage,
   createTombstonesForFolderContents,
   removeDuplicateBookmarks,
   formatSyncTime,
@@ -99,9 +119,6 @@ describe("Background Module", () => {
   describe("ACTIONS", () => {
     it("defines expected action constants", () => {
       expect(ACTIONS.SYNC).to.equal("Sync");
-      expect(ACTIONS.CONFLICT).to.equal("Conflict");
-      expect(ACTIONS.CONFLICT_LOCAL).to.equal("Conflict-local");
-      expect(ACTIONS.CONFLICT_REMOTE).to.equal("Conflict-remote");
       expect(ACTIONS.CANCEL).to.equal("cancelChanges");
     });
   });
@@ -275,6 +292,137 @@ describe("Background Module", () => {
   });
 
   // ============================================
+  // Recording a rename (onChanged) from the id map
+  // ============================================
+
+  describe("recording a rename", () => {
+    // Toolbar > F > [Sub > c, a]
+    const tree = [
+      {
+        id: "root",
+        title: "",
+        children: [
+          {
+            id: "tb",
+            title: "Toolbar",
+            index: 0,
+            children: [
+              {
+                id: "f",
+                title: "F",
+                index: 0,
+                children: [
+                  {
+                    id: "sub",
+                    title: "Sub",
+                    index: 0,
+                    children: [
+                      { id: "c", title: "c", url: "http://c.com", index: 0 },
+                    ],
+                  },
+                  { id: "a", title: "a", url: "http://a.com", index: 1 },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    // Flat state of the same tree with the folder named `name`
+    const flat = (name) => [
+      { title: name, path: ["Toolbar"], index: 0 },
+      { title: "Sub", path: ["Toolbar", name], index: 0 },
+      { title: "c", url: "http://c.com", path: ["Toolbar", name, "Sub"], index: 0 },
+      { title: "a", url: "http://a.com", path: ["Toolbar", name], index: 1 },
+    ];
+    const describeTomb = (t) => `${t.title}|${t.path.join("/")}`;
+    const onChanged = queueBookmarkEvent("changed");
+    const onRemoved = queueBookmarkEvent("removed");
+
+    let store;
+    let clock;
+    beforeEach(async () => {
+      // The debounced sync after each event must not run
+      clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      store = { tombstones: [] };
+      browser.storage.local.get.callsFake(async (keys) => {
+        const out = {};
+        for (const k of [].concat(keys)) if (k in store) out[k] = store[k];
+        return out;
+      });
+      browser.storage.local.set.callsFake(async (obj) => Object.assign(store, obj));
+      browser.bookmarks.getTree.resolves(tree);
+      await loadIdMap();
+      // Firefox has applied the change by the time the listener runs; the
+      // recording needs nothing from it but the duplicate check
+      browser.bookmarks.get.rejects(new Error("not needed"));
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
+    it("folder rename tombstones the folder and everything inside at the old path", async () => {
+      await onChanged("f", { title: "G" });
+
+      expect(store.tombstones.map(describeTomb).sort()).to.deep.equal([
+        "F|Toolbar",
+        "Sub|Toolbar/F",
+        "a|Toolbar/F",
+        "c|Toolbar/F/Sub",
+      ]);
+    });
+
+    it("after a folder rename, changes inside are recorded at the new path", async () => {
+      await onChanged("f", { title: "G" });
+      store.tombstones = [];
+
+      await onRemoved("c", { parentId: "sub", index: 0, node: { id: "c", title: "c", url: "http://c.com" } });
+
+      expect(store.tombstones.map(describeTomb)).to.deep.equal(["c|Toolbar/G/Sub"]);
+    });
+
+    it("the rename then syncs without reviving the old folder", async () => {
+      await onChanged("f", { title: "G" });
+
+      const result = syncMod.calcSyncChanges(
+        flat("F"),
+        [...flat("G"), ...store.tombstones],
+        flat("F"),
+      );
+
+      const active = result.newState.filter((b) => !b.deleted);
+      expect(
+        active.filter((b) => b.title === "F" || b.path.includes("F")),
+        "nothing left of F",
+      ).to.be.empty;
+      expect(result.localChanges.insertions, "local insertions").to.be.empty;
+      expect(result.localChanges.deletions, "local deletions").to.be.empty;
+      expect(result.remoteChanges.insertions).to.have.lengthOf(4);
+      expect(result.remoteChanges.deletions).to.have.lengthOf(4);
+    });
+
+    it("bookmark rename tombstones only the old bookmark", async () => {
+      await onChanged("a", { title: "b" });
+
+      expect(store.tombstones.map(describeTomb)).to.deep.equal(["a|Toolbar/F"]);
+    });
+
+    it("url change of a bookmark tombstones the old url", async () => {
+      await onChanged("a", { url: "http://new.com/" });
+
+      expect(store.tombstones.map((t) => t.url)).to.deep.equal(["http://a.com"]);
+    });
+
+    it("records nothing when nothing changed or the entry is unknown", async () => {
+      await onChanged("f", { title: "F" });
+      await onChanged("x", { title: "Y" });
+
+      expect(store.tombstones).to.be.empty;
+    });
+  });
+
+  // ============================================
   // removeDuplicateBookmarks
   // ============================================
 
@@ -350,6 +498,1328 @@ describe("Background Module", () => {
 
       // Should not throw
       await removeDuplicateBookmarks("nonexistent");
+    });
+  });
+
+  // ============================================
+  // "This version is master"
+  // ============================================
+
+  const bm = (title, folder, index = 0) => ({
+    title,
+    url: `http://${title.toLowerCase()}.com`,
+    path: ["Toolbar", ...(folder ? [folder] : [])],
+    index,
+  });
+  const folder = (title, index) => ({ title, path: ["Toolbar"], index });
+  const tomb = (entry, deletedAt = 1000) => ({
+    ...entry,
+    url: entry.url || "",
+    deleted: true,
+    deletedAt,
+  });
+  const key = (b) =>
+    `${b.title}|${(b.path || []).join("/")}|${b.url || ""}${b.deleted ? " [DEL]" : ""}`;
+
+  describe("buildMasterRemoteState()", () => {
+    it("pushes the local bookmarks and tombstones what only remote has", () => {
+      const local = [folder("P", 0), bm("X", "P")];
+      const remote = [folder("P", 0), bm("X", "P"), bm("Dup", "P", 1)];
+
+      const result = buildMasterRemoteState(local, [], remote);
+
+      expect(result.filter((b) => !b.deleted).map(key)).to.deep.equal(
+        local.map(key),
+      );
+      expect(result.filter((b) => b.deleted).map(key)).to.deep.equal([
+        "Dup|Toolbar/P|http://dup.com [DEL]",
+      ]);
+    });
+
+    it("keeps existing tombstones with their original deletedAt", () => {
+      const old = tomb(bm("Gone", "P"), 42);
+      const result = buildMasterRemoteState([folder("P", 0)], [], [old]);
+
+      const kept = result.find((b) => b.deleted && b.title === "Gone");
+      expect(kept.deletedAt).to.equal(42);
+    });
+
+    it("includes local tombstones once, even if remote has the same one", () => {
+      const t = tomb(bm("Gone", "P"));
+      const result = buildMasterRemoteState([folder("P", 0)], [t], [t]);
+
+      expect(result.filter((b) => b.deleted)).to.have.lengthOf(1);
+    });
+
+    it("drops tombstones for entries the master keeps", () => {
+      // X is alive locally (different index does not matter), folder F has
+      // content locally: neither may be pushed as deleted.
+      const local = [folder("F", 0), bm("X", "F", 3)];
+      const remote = [tomb(bm("X", "F")), tomb(folder("F", 0))];
+
+      const result = buildMasterRemoteState(local, [], remote);
+
+      expect(result.filter((b) => b.deleted)).to.be.empty;
+    });
+
+    it("does not tombstone remote entries that only differ by index", () => {
+      const result = buildMasterRemoteState(
+        [bm("X", null, 0)],
+        [],
+        [bm("X", null, 7)],
+      );
+      expect(result.filter((b) => b.deleted)).to.be.empty;
+    });
+
+    it("other machines converge to the master on their next sync", () => {
+      // Machine A moved X from P to Q and also has a duplicate D in P.
+      // Machine B (stale, the chosen master) still has X in P and no D.
+      const machineA = [folder("P", 0), folder("Q", 1), bm("X", "Q"), bm("D", "P")];
+      const machineB = [folder("P", 0), folder("Q", 1), bm("X", "P")];
+
+      const pushed = buildMasterRemoteState(machineB, [], machineA);
+
+      // A syncs: its baseline and local are what it last pushed
+      const result = syncMod.calcSyncChanges(machineA, machineA, pushed);
+
+      expect(result.remoteChanges.insertions, "A pushes nothing back").to.be
+        .empty;
+      expect(result.remoteChanges.deletions).to.be.empty;
+      expect(result.localChanges.deletions.map(key).sort()).to.deep.equal([
+        "D|Toolbar/P|http://d.com",
+        "X|Toolbar/Q|http://x.com",
+      ]);
+      expect(result.localChanges.insertions.map(key)).to.deep.equal([
+        "X|Toolbar/P|http://x.com",
+      ]);
+    });
+  });
+
+  describe("handleForcePushLocal()", () => {
+    const config = { url: "http://dav/bm.json", username: "u", password: "p" };
+    // Local tree: Toolbar > X
+    const tree = [
+      {
+        id: "root",
+        title: "",
+        children: [
+          {
+            id: "tb",
+            title: "Toolbar",
+            index: 0,
+            children: [{ id: "x", title: "X", url: "http://x.com", index: 0 }],
+          },
+        ],
+      },
+    ];
+
+    function stubRemote(getResponse) {
+      global.fetch.callsFake(async (url, opts) => {
+        if (opts && opts.method === "PUT") return { ok: true, status: 201 };
+        return getResponse;
+      });
+    }
+
+    function putCalls() {
+      return global.fetch
+        .getCalls()
+        .filter((c) => c.args[1] && c.args[1].method === "PUT");
+    }
+
+    function storedValue(name) {
+      const call = browser.storage.local.set
+        .getCalls()
+        .find((c) => name in c.args[0]);
+      return call ? call.args[0][name] : undefined;
+    }
+
+    beforeEach(() => {
+      browser.bookmarks.getTree.resolves(tree);
+    });
+
+    it("overwrites the remote with local bookmarks plus removal tombstones", async () => {
+      const remote = [
+        { title: "Toolbar", path: [], index: 0 },
+        bm("X"),
+        bm("Dup", null, 1),
+      ];
+      stubRemote({
+        status: 200,
+        ok: true,
+        text: sinon.stub().resolves(JSON.stringify(remote)),
+      });
+
+      const result = await handleForcePushLocal(config);
+
+      expect(result.success).to.be.true;
+      expect(putCalls()).to.have.lengthOf(1);
+      const body = JSON.parse(putCalls()[0].args[1].body);
+      expect(body.filter((b) => !b.deleted).map((b) => b.title)).to.include.members(
+        ["Toolbar", "X"],
+      );
+      expect(body.filter((b) => b.deleted).map((b) => b.title)).to.deep.equal([
+        "Dup",
+      ]);
+
+      // Baseline is the pushed local state, so the next sync is a no-op
+      expect(storedValue("lastSyncedState").map((b) => b.title)).to.include("X");
+      expect(storedValue("tombstones").map((b) => b.title)).to.deep.equal([
+        "Dup",
+      ]);
+    });
+
+    it("writes the local state when the remote file does not exist yet", async () => {
+      stubRemote({ status: 404, ok: false });
+
+      const result = await handleForcePushLocal(config);
+
+      expect(result.success).to.be.true;
+      const body = JSON.parse(putCalls()[0].args[1].body);
+      expect(body.some((b) => b.deleted)).to.be.false;
+    });
+
+    it("aborts without writing anything when the remote cannot be read", async () => {
+      stubRemote({ status: 503, ok: false });
+
+      let error = null;
+      try {
+        await handleForcePushLocal(config);
+      } catch (e) {
+        error = e;
+      }
+
+      expect(error).to.be.an("error");
+      expect(putCalls()).to.be.empty;
+      expect(storedValue("lastSyncedState")).to.be.undefined;
+    });
+
+    it("aborts when another machine writes between its read and its write", async () => {
+      let reads = 0;
+      global.fetch.callsFake(async (url, opts) => {
+        if (opts && opts.method === "PUT") return { ok: true, status: 201 };
+        reads++;
+        const remote = reads === 1 ? [bm("X")] : [bm("X"), bm("New")];
+        return { status: 200, ok: true, text: async () => JSON.stringify(remote) };
+      });
+
+      let error = null;
+      try {
+        await handleForcePushLocal(config);
+      } catch (e) {
+        error = e;
+      }
+
+      expect(error.remoteChanged).to.be.true;
+      expect(putCalls()).to.be.empty;
+      expect(storedValue("lastSyncedState")).to.be.undefined;
+    });
+
+    it("refuses to run without a configured URL", async () => {
+      let error = null;
+      try {
+        await handleForcePushLocal({ url: "" });
+      } catch (e) {
+        error = e;
+      }
+
+      expect(error).to.be.an("error");
+      expect(global.fetch.called).to.be.false;
+    });
+  });
+
+  // ============================================
+  // Remote changed since it was read
+  // ============================================
+
+  describe("remote changed since it was read", () => {
+    const config = { url: "http://dav/bm.json", username: "u", password: "p" };
+    const tree = [
+      {
+        id: "root",
+        title: "",
+        children: [
+          {
+            id: "tb",
+            title: "Toolbar",
+            index: 0,
+            children: [{ id: "x", title: "X", url: "http://x.com", index: 0 }],
+          },
+        ],
+      },
+    ];
+    // What a snapshot of `tree` looks like after a JSON round trip
+    const snapshot = [
+      { title: "", path: [] },
+      { title: "Toolbar", index: 0, path: [] },
+      { title: "X", index: 0, path: ["Toolbar"], url: "http://x.com" },
+    ];
+    const noChanges = { insertions: [], deletions: [], updates: [] };
+
+    // GET serves the next entry of `reads` (repeating the last one); PUT succeeds
+    function serveReads(...reads) {
+      let n = 0;
+      global.fetch.callsFake(async (url, opts) => {
+        if (opts && opts.method === "PUT") return { ok: true, status: 201 };
+        const remote = reads[Math.min(n++, reads.length - 1)];
+        if (remote === null) return { status: 404, ok: false };
+        return { status: 200, ok: true, text: async () => JSON.stringify(remote) };
+      });
+    }
+    const putCalls = () =>
+      global.fetch.getCalls().filter((c) => c.args[1] && c.args[1].method === "PUT");
+    const messages = () =>
+      browser.storage.local.set
+        .getCalls()
+        .map((c) => c.args[0].message)
+        .filter(Boolean);
+
+    beforeEach(() => {
+      // The top-level sinon.resetBehavior() wipes the setup.js defaults
+      browser.runtime.getURL.returns("mockedURL");
+      browser.tabs.query.resolves([]);
+      browser.tabs.create.resolves({ id: 1 });
+      browser.tabs.get.resolves(null);
+      browser.tabs.update.resolves();
+      browser.tabs.remove.resolves();
+      browser.storage.local.remove.resolves();
+
+      browser.bookmarks.getTree.resolves(tree);
+      browser.bookmarks.search.resolves([]);
+      browser.storage.local.get.resolves({
+        lastSyncedState: snapshot,
+        tombstones: [],
+      });
+    });
+
+    it("Proceed on a stale confirmation page applies nothing and recalculates", async () => {
+      // The page was built while remote held only the Toolbar folder and
+      // wants to insert Y locally. Since then another machine pushed X.
+      const staleRemote = snapshot.slice(0, 2);
+      await displayConfirmationPage(
+        {
+          localChanges: {
+            ...noChanges,
+            insertions: [{ title: "Y", url: "http://y.com", path: ["Toolbar"], index: 1 }],
+          },
+          remoteChanges: noChanges,
+        },
+        "Sync",
+        [],
+        staleRemote,
+      );
+      serveReads(snapshot);
+
+      await handleSync(config);
+
+      expect(browser.bookmarks.search.called, "no local lookups").to.be.false;
+      expect(browser.bookmarks.create.called, "no local inserts").to.be.false;
+      expect(putCalls(), "nothing written to WebDAV").to.be.empty;
+      expect(messages().some((m) => m.includes("WebDAV changed"))).to.be.true;
+    });
+
+    it("Proceed writes to WebDAV when the remote is unchanged", async () => {
+      await displayConfirmationPage(
+        { localChanges: noChanges, remoteChanges: noChanges },
+        "Sync",
+        [],
+        snapshot,
+      );
+      serveReads(snapshot);
+
+      await handleSync(config);
+
+      expect(putCalls()).to.have.lengthOf(1);
+    });
+
+    it("background sync skips its write when the remote changes mid-sync", async () => {
+      // First read: file missing -> initial push. Before the push another
+      // machine creates the file.
+      serveReads(null, snapshot);
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(putCalls()).to.be.empty;
+      expect(messages().some((m) => m.includes("WebDAV changed"))).to.be.true;
+    });
+  });
+  // ============================================
+  // needsConfirmation
+  // ============================================
+
+  describe("needsConfirmation()", () => {
+    const toolbar = { title: "Toolbar", path: [], index: 0 };
+    const site = (title, folder = null, index = 0) => ({
+      title,
+      url: `http://${title.toLowerCase()}.com`,
+      path: folder ? ["Toolbar", folder] : ["Toolbar"],
+      index,
+    });
+    const many = (prefix, n) =>
+      Array.from({ length: n }, (_, i) => site(`${prefix}${i}`, null, i));
+    const none = () => ({ insertions: [], deletions: [], updates: [] });
+    // Runs the real merge, then asks the policy
+    function decide(baseline, local, remote, mode = "removals") {
+      const result = syncMod.calcSyncChanges(baseline, local, remote);
+      return needsConfirmation(mode, local, remote, result.newState, result);
+    }
+
+    it("pushes your own new bookmark without asking", () => {
+      const base = [toolbar, site("X")];
+      expect(decide(base, [...base, site("Y", null, 1)], base)).to.be.false;
+    });
+
+    it("pulls another machine's new bookmark without asking", () => {
+      const base = [toolbar, site("X")];
+      expect(decide(base, base, [...base, site("Z", null, 1)])).to.be.false;
+    });
+
+    it("follows another machine's move without asking", () => {
+      const base = [toolbar, { title: "F", path: ["Toolbar"], index: 1 }, site("X")];
+      const moved = [toolbar, { title: "F", path: ["Toolbar"], index: 1 }, site("X", "F")];
+      const remote = [...moved, tomb(site("X"))];
+      expect(decide(base, base, remote)).to.be.false;
+    });
+
+    it("drops a duplicate without asking when the url stays", () => {
+      const base = [toolbar, { title: "F", path: ["Toolbar"], index: 1 }, site("X"), site("X", "F")];
+      const remote = [toolbar, { title: "F", path: ["Toolbar"], index: 1 }, site("X"), tomb(site("X", "F"))];
+      expect(decide(base, base, remote)).to.be.false;
+    });
+
+    it("asks before deleting a bookmark from this browser", () => {
+      const base = [toolbar, site("X")];
+      expect(decide(base, base, [toolbar, tomb(site("X"))])).to.be.true;
+    });
+
+    it("asks when another machine changed a url (the old url disappears)", () => {
+      const base = [toolbar, site("X")];
+      const changed = { ...site("X"), url: "http://elsewhere.com" };
+      expect(decide(base, base, [toolbar, changed, tomb(site("X"))])).to.be.true;
+    });
+
+    it("asks when more than 10 bookmarks arrive at once", () => {
+      const base = [toolbar];
+      expect(decide(base, base, [toolbar, ...many("N", 11)])).to.be.true;
+      expect(decide(base, base, [toolbar, ...many("N", 10)])).to.be.false;
+    });
+
+    it("asks when more than 10 of your deletions would be pushed", () => {
+      const base = [toolbar, ...many("D", 11)];
+      const local = [toolbar, ...many("D", 11).map(tomb)];
+      expect(decide(base, local, base)).to.be.true;
+
+      const few = [toolbar, ...many("D", 3).map(tomb), ...many("D", 11).slice(3)];
+      expect(decide(base, few, base)).to.be.false;
+    });
+
+    it("never asks for position-only changes, even in 'always' mode", () => {
+      const base = [toolbar, site("X", null, 0), site("Y", null, 1)];
+      const swapped = [toolbar, site("X", null, 1), site("Y", null, 0)];
+      expect(decide(base, base, swapped, "always")).to.be.false;
+    });
+
+    it("'always' mode asks for any insertion or deletion", () => {
+      const base = [toolbar, site("X")];
+      expect(decide(base, [...base, site("Y", null, 1)], base, "always")).to.be.true;
+    });
+  });
+
+  // ============================================
+  // runExclusive
+  // ============================================
+
+  describe("runExclusive()", () => {
+    it("runs tasks one at a time, in order", async () => {
+      const log = [];
+      const task = (name, ms) => async () => {
+        log.push(`${name} start`);
+        await new Promise((r) => setTimeout(r, ms));
+        log.push(`${name} end`);
+        return name;
+      };
+
+      const results = await Promise.all([
+        runExclusive(task("a", 10)),
+        runExclusive(task("b", 1)),
+      ]);
+
+      expect(results).to.deep.equal(["a", "b"]);
+      expect(log).to.deep.equal(["a start", "a end", "b start", "b end"]);
+    });
+
+    it("a failing task does not block the next one", async () => {
+      const failed = runExclusive(async () => {
+        throw new Error("boom");
+      });
+      const next = runExclusive(async () => "ran");
+
+      let error = null;
+      try {
+        await failed;
+      } catch (e) {
+        error = e;
+      }
+      expect(error.message).to.equal("boom");
+      expect(await next).to.equal("ran");
+    });
+  });
+
+  // ============================================
+  // Automatic apply in syncAllBookmarks
+  // ============================================
+
+  describe("syncAllBookmarks() automatic apply", () => {
+    const config = { url: "http://dav/bm.json", username: "u", password: "p" };
+    const node = (id, title, url, index) => ({ id, title, url, index });
+    const treeWith = (...children) => [
+      { id: "root", title: "", children: [{ ...node("tb", "Toolbar", undefined, 0), children }] },
+    ];
+    // Flat entries as getLocalBookmarksSnapshot returns them
+    const root = { title: "", path: [] };
+    const toolbar = { title: "Toolbar", index: 0, path: [] };
+    const entry = (title, index) => ({
+      title,
+      index,
+      path: ["Toolbar"],
+      url: `http://${title.toLowerCase()}.com`,
+    });
+
+    function serve(remote) {
+      global.fetch.callsFake(async (url, opts) => {
+        if (opts && opts.method === "PUT") return { ok: true, status: 201 };
+        return { status: 200, ok: true, text: async () => JSON.stringify(remote) };
+      });
+    }
+    const putCalls = () =>
+      global.fetch.getCalls().filter((c) => c.args[1] && c.args[1].method === "PUT");
+    const messages = () =>
+      browser.storage.local.set
+        .getCalls()
+        .map((c) => c.args[0].message)
+        .filter(Boolean);
+
+    function setup({ tree, baseline, remote, confirmMode }) {
+      // Not reset by the top-level beforeEach; earlier tests opened tabs
+      browser.tabs.create.reset();
+      browser.notifications.create.reset();
+      browser.runtime.getURL.returns("mockedURL");
+      browser.tabs.query.resolves([]);
+      browser.tabs.create.resolves({ id: 1 });
+      browser.tabs.get.resolves(null);
+      browser.tabs.update.resolves();
+      browser.tabs.remove.resolves();
+      browser.storage.local.remove.resolves();
+      browser.storage.sync.get.resolves(confirmMode ? { confirmMode } : {});
+      browser.bookmarks.getTree.resolves(tree);
+      browser.bookmarks.search.resolves([]);
+      browser.storage.local.get.resolves({ lastSyncedState: baseline, tombstones: [] });
+      serve(remote);
+    }
+
+    it("pushes your own new bookmark without opening the confirmation tab", async () => {
+      const base = [root, toolbar, entry("X", 0)];
+      setup({
+        tree: treeWith(node("x", "X", "http://x.com", 0), node("y", "Y", "http://y.com", 1)),
+        baseline: base,
+        remote: base,
+      });
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(browser.tabs.create.called, "no confirmation tab").to.be.false;
+      expect(putCalls()).to.have.lengthOf(1);
+      const pushed = JSON.parse(putCalls()[0].args[1].body);
+      expect(pushed.map((b) => b.title)).to.include("Y");
+      expect(messages().some((m) => m.includes("applied automatically"))).to.be.true;
+    });
+
+    it("pulls another machine's bookmark without asking", async () => {
+      const base = [root, toolbar, entry("X", 0)];
+      setup({
+        tree: treeWith(node("x", "X", "http://x.com", 0)),
+        baseline: base,
+        remote: [...base, entry("Z", 1)],
+      });
+
+      await syncAllBookmarks(config.url, config.username, config.password, true);
+
+      expect(browser.tabs.create.called, "no confirmation tab").to.be.false;
+      expect(browser.notifications.create.called, "no notification").to.be.false;
+      expect(
+        browser.bookmarks.create.calledWithMatch({ title: "Z", url: "http://z.com" }),
+        "Z created locally",
+      ).to.be.true;
+      expect(putCalls()).to.have.lengthOf(1);
+    });
+
+    it("opens the confirmation tab before deleting a bookmark here", async () => {
+      const base = [root, toolbar, entry("X", 0)];
+      setup({
+        tree: treeWith(node("x", "X", "http://x.com", 0)),
+        baseline: base,
+        remote: [root, toolbar, tomb(entry("X", 0))],
+      });
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(browser.tabs.create.calledOnce, "confirmation tab").to.be.true;
+      expect(browser.bookmarks.remove.called, "nothing deleted yet").to.be.false;
+      expect(putCalls(), "nothing written yet").to.be.empty;
+    });
+
+    it("'always' mode asks even for your own new bookmark", async () => {
+      const base = [root, toolbar, entry("X", 0)];
+      setup({
+        tree: treeWith(node("x", "X", "http://x.com", 0), node("y", "Y", "http://y.com", 1)),
+        baseline: base,
+        remote: base,
+        confirmMode: "always",
+      });
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(browser.tabs.create.calledOnce).to.be.true;
+      expect(putCalls()).to.be.empty;
+    });
+  });
+
+  // ============================================
+  // One queue: bookmark events, syncs, Proceed
+  // ============================================
+
+  describe("bookmark events in the shared queue", () => {
+    let clock;
+    const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+    // storage.local that really stores, and answers a moment later like the
+    // real one (so overlapping read-modify-write cycles can interleave)
+    function realisticStorage(initial) {
+      const data = JSON.parse(JSON.stringify(initial));
+      browser.storage.local.get.callsFake(async (keys) => {
+        await tick();
+        const result = {};
+        for (const key of [].concat(keys)) {
+          if (key in data) result[key] = JSON.parse(JSON.stringify(data[key]));
+        }
+        return result;
+      });
+      browser.storage.local.set.callsFake(async (values) => {
+        await tick();
+        Object.assign(data, JSON.parse(JSON.stringify(values)));
+      });
+      return data;
+    }
+
+    // root > Toolbar > [ a, b, c, A > [x], B ]
+    const tree = () => [
+      {
+        id: "root",
+        title: "",
+        children: [
+          {
+            id: "toolbar",
+            title: "Toolbar",
+            index: 0,
+            children: [
+              ...["a", "b", "c"].map((id, index) => ({ id, title: id.toUpperCase(), url: `http://${id}.com`, index })),
+              { id: "fa", title: "A", index: 3, children: [{ id: "x", title: "X", url: "http://x.com", index: 0 }] },
+              { id: "fb", title: "B", index: 4, children: [] },
+            ],
+          },
+        ],
+      },
+    ];
+    const onMoved = queueBookmarkEvent("moved");
+    const onRemoved = queueBookmarkEvent("removed");
+    const removal = (id, title, parentId = "toolbar") => [
+      id,
+      { parentId, index: 0, node: { id, title, url: `http://${id}.com`, type: "bookmark" } },
+    ];
+
+    beforeEach(async () => {
+      // The debounced sync after each event must not run
+      clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      browser.bookmarks.getTree.resolves(tree());
+      await loadIdMap();
+      // By the time a listener runs, Firefox has applied the change: what
+      // was removed cannot be looked up any more
+      browser.bookmarks.get.rejects(new Error("Bookmark not found"));
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
+    it("deleting several bookmarks at once keeps a tombstone for each", async () => {
+      const data = realisticStorage({ tombstones: [] });
+
+      // Firefox fires these back to back, without waiting for the listeners
+      await Promise.all([
+        onRemoved(...removal("a", "A")),
+        onRemoved(...removal("b", "B")),
+        onRemoved(...removal("c", "C")),
+      ]);
+
+      expect(data.tombstones.map((t) => t.title).sort()).to.deep.equal(["A", "B", "C"]);
+      expect(data.tombstones.every((t) => t.deleted && t.path[0] === "Toolbar")).to.be.true;
+    });
+
+    it("a move and a removal right after it each leave the place they took away", async () => {
+      const data = realisticStorage({ tombstones: [] });
+
+      await Promise.all([
+        onMoved("x", { parentId: "fb", index: 0, oldParentId: "fa", oldIndex: 0 }),
+        onRemoved(...removal("x", "X", "fb")),
+      ]);
+
+      expect(data.tombstones.map((t) => t.path.join("/"))).to.deep.equal([
+        "Toolbar/A",
+        "Toolbar/B",
+      ]);
+    });
+
+    it("an event that arrives while the bookmarks are read again is not lost", async () => {
+      const data = realisticStorage({ tombstones: [] });
+      const onCreated = queueBookmarkEvent("created");
+      let answer;
+      browser.bookmarks.getTree.returns(new Promise((resolve) => (answer = resolve)));
+
+      const loading = loadIdMap();
+      // The user adds N to B while Firefox is still reading the tree, which
+      // it reads without N
+      const created = onCreated("n", { parentId: "fb", title: "N", url: "http://n.com", index: 0 });
+      answer(tree());
+      await loading;
+      await created;
+      // A move needs the map to know where N was
+      await onMoved("n", { parentId: "fa", index: 1, oldParentId: "fb", oldIndex: 0 });
+
+      expect(data.tombstones.map((t) => `${t.path.join("/")}/${t.title}`)).to.deep.equal(["Toolbar/B/N"]);
+    });
+
+    it("events the sync causes itself are not recorded, the user's at the same time are", async () => {
+      const data = realisticStorage({ tombstones: [] });
+      let userRecording;
+      // Firefox sends the event before it answers the call
+      browser.bookmarks.remove.callsFake(async (id) => {
+        expect(onRemoved(...removal(id, id.toUpperCase())), "own event").to.be.undefined;
+        // The user removes b at the same moment
+        userRecording = onRemoved(...removal("b", "B"));
+      });
+
+      await ownBookmarks.remove("a");
+      await userRecording;
+
+      expect(data.tombstones.map((t) => t.title)).to.deep.equal(["B"]);
+    });
+  });
+
+  describe("bookmark changes while a sync runs", () => {
+    const config = { url: "http://dav/bm.json", username: "u", password: "p" };
+    let clock;
+    const root = { title: "", path: [] };
+    const toolbar = { title: "Toolbar", index: 0, path: [] };
+    const entry = (title, index) => ({
+      title,
+      index,
+      path: ["Toolbar"],
+      url: `http://${title.toLowerCase()}.com`,
+    });
+    const node = (title, index) => ({
+      id: title.toLowerCase(),
+      title,
+      url: `http://${title.toLowerCase()}.com`,
+      index,
+    });
+    const base = [root, toolbar, entry("X", 0)];
+    const putCalls = () =>
+      global.fetch.getCalls().filter((c) => c.args[1] && c.args[1].method === "PUT");
+    const getCalls = () =>
+      global.fetch.getCalls().filter((c) => !c.args[1] || c.args[1].method !== "PUT");
+    const savedBaseline = () =>
+      browser.storage.local.set.getCalls().some((c) => "lastSyncedState" in c.args[0]);
+    const messages = () =>
+      browser.storage.local.set
+        .getCalls()
+        .map((c) => c.args[0].message)
+        .filter(Boolean);
+    const statusSets = () =>
+      browser.storage.local.set.getCalls().filter((c) => "syncFailed" in c.args[0]);
+
+    // A user change, as the bookmark listener sees it
+    const userChange = queueBookmarkEvent("changed");
+
+    /** Serve `remote` to every GET; `onGet(n)` runs at the n-th GET (1-based). */
+    function serve(remote, onGet = () => {}) {
+      let gets = 0;
+      global.fetch.callsFake(async (url, opts) => {
+        if (opts && opts.method === "PUT") return { ok: true, status: 201 };
+        onGet(++gets);
+        return { status: 200, ok: true, text: async () => JSON.stringify(remote) };
+      });
+    }
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      browser.tabs.create.reset();
+      browser.browserAction.setBadgeText.resetHistory();
+      browser.runtime.getURL.returns("mockedURL");
+      browser.tabs.query.resolves([]);
+      browser.tabs.create.resolves({ id: 1 });
+      browser.tabs.get.resolves(null);
+      browser.tabs.update.resolves();
+      browser.tabs.remove.resolves();
+      browser.storage.local.remove.resolves();
+      browser.storage.sync.get.resolves({});
+      browser.bookmarks.search.resolves([]);
+      browser.storage.local.get.resolves({ lastSyncedState: base, tombstones: [] });
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
+    // Local has a new bookmark Y: the sync pushes it without asking.
+    // GET 1: the sync reads WebDAV; GET 2: applySync checks it is unchanged;
+    // GET 3: the check right before the write.
+    function pushY() {
+      browser.bookmarks.getTree.resolves([
+        {
+          id: "root",
+          title: "",
+          children: [
+            { id: "tb", title: "Toolbar", index: 0, children: [node("X", 0), node("Y", 1)] },
+          ],
+        },
+      ]);
+    }
+
+    it("a change before the local apply stops the sync before it touches anything", async () => {
+      pushY();
+      serve(base, (n) => n === 2 && userChange("y", {}));
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(putCalls(), "nothing written").to.be.empty;
+      expect(savedBaseline(), "baseline kept").to.be.false;
+      expect(messages().some((m) => m.includes("Bookmarks changed during sync"))).to.be.true;
+    });
+
+    it("a change during the write keeps the old baseline", async () => {
+      pushY();
+      serve(base, (n) => n === 3 && userChange("y", {}));
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(putCalls(), "the write had started").to.have.lengthOf(1);
+      expect(savedBaseline(), "baseline kept").to.be.false;
+    });
+
+    it("a sync does not start while bookmark changes still wait to be recorded", async () => {
+      pushY();
+      serve(base);
+      let release;
+      // The recording waits for Firefox (the duplicate check)
+      browser.bookmarks.get
+        .withArgs("slow")
+        .returns(new Promise((resolve) => (release = resolve)));
+      const recording = userChange("slow", { title: "Slow" });
+
+      try {
+        await syncAllBookmarks(config.url, config.username, config.password, false);
+        expect(getCalls(), "WebDAV not even read").to.be.empty;
+      } finally {
+        // Unblock the shared queue for the following tests
+        release([]);
+        await recording;
+      }
+    });
+
+    it("a refused local change writes nothing to WebDAV and is shown", async () => {
+      browser.bookmarks.getTree.resolves([
+        {
+          id: "root",
+          title: "",
+          children: [{ id: "tb", title: "Toolbar", index: 0, children: [node("X", 0)] }],
+        },
+      ]);
+      browser.bookmarks.create.rejects(new Error("parentGuid must be a folder"));
+      serve([...base, entry("Z", 1)]);
+
+      const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(result.success).to.be.false;
+      expect(putCalls(), "nothing written").to.be.empty;
+      expect(savedBaseline(), "baseline kept").to.be.false;
+      const status = statusSets().pop().args[0];
+      expect(status.syncFailed).to.be.true;
+      expect(status.message).to.match(/^Sync failed: 1 change could not be applied/);
+      expect(status.syncFailures).to.deep.equal([
+        {
+          action: "add",
+          title: "Z",
+          url: "http://z.com",
+          path: ["Toolbar"],
+          error: "parentGuid must be a folder",
+        },
+      ]);
+      expect(browser.browserAction.setBadgeText.lastCall.args[0]).to.deep.equal({ text: "!" });
+    });
+
+    it("an unreachable server is shown as a failure, not as a sync", async () => {
+      pushY();
+      global.fetch.rejects(new TypeError("NetworkError when attempting to fetch resource."));
+
+      const result = await syncAllBookmarks(config.url, config.username, config.password, true);
+
+      expect(result.success).to.be.false;
+      expect(messages().some((m) => m.startsWith("Last sync"))).to.be.false;
+      const status = statusSets().pop().args[0];
+      expect(status.syncFailed).to.be.true;
+      expect(status.message).to.include("Could not read WebDAV: NetworkError");
+    });
+
+    it("a working sync clears the failure mark", async () => {
+      pushY();
+      serve(base);
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(statusSets().pop().args[0].syncFailed).to.be.false;
+      expect(browser.browserAction.setBadgeText.lastCall.args[0]).to.deep.equal({ text: "" });
+    });
+
+    describe("while the sync changes the bookmarks here", () => {
+      const onCreated = queueBookmarkEvent("created");
+      const onRemoved = queueBookmarkEvent("removed");
+      // Z arrives from another machine; the sync creates it here
+      let duringCreate;
+
+      beforeEach(async () => {
+        browser.bookmarks.getTree.resolves([
+          {
+            id: "root",
+            title: "",
+            children: [{ id: "tb", title: "Toolbar", index: 0, children: [node("X", 0)] }],
+          },
+        ]);
+        await loadIdMap();
+        duringCreate = () => {};
+        // Firefox sends the event before it answers the call
+        browser.bookmarks.create.callsFake(async (props) => {
+          const created = { id: "z", ...props, url: new URL(props.url).href };
+          onCreated("z", created);
+          duringCreate();
+          return created;
+        });
+        serve([...base, entry("Z", 1)]);
+      });
+
+      it("its own changes do not count as changes of the user's", async () => {
+        const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+
+        expect(result.success).to.be.true;
+        expect(browser.bookmarks.create.calledOnce).to.be.true;
+        expect(putCalls(), "written").to.have.lengthOf(1);
+        expect(savedBaseline()).to.be.true;
+        expect(messages().some((m) => m.includes("changed during sync"))).to.be.false;
+      });
+
+      it("a change the user makes meanwhile is recorded and stops the write", async () => {
+        let recording;
+        duringCreate = () => {
+          recording = onRemoved("x", {
+            parentId: "tb",
+            index: 0,
+            node: { id: "x", title: "X", url: "http://x.com", type: "bookmark" },
+          });
+        };
+
+        await syncAllBookmarks(config.url, config.username, config.password, false);
+        await recording;
+
+        expect(putCalls(), "nothing written").to.be.empty;
+        expect(savedBaseline(), "baseline kept").to.be.false;
+        expect(messages().some((m) => m.includes("Bookmarks changed during sync"))).to.be.true;
+        const saved = browser.storage.local.set.getCalls().filter((c) => "tombstones" in c.args[0]);
+        expect(saved.pop().args[0].tombstones.map((t) => t.title)).to.deep.equal(["X"]);
+      });
+
+      it("a change that fails because of the user's change meanwhile is retried, not reported", async () => {
+        let recording;
+        // The user removes the toolbar's last bookmark; Firefox then refuses Z
+        browser.bookmarks.create.callsFake(async () => {
+          recording = onRemoved("x", {
+            parentId: "tb",
+            index: 0,
+            node: { id: "x", title: "X", url: "http://x.com", type: "bookmark" },
+          });
+          throw new Error("parentGuid must be a folder");
+        });
+
+        const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+        await recording;
+
+        expect(result.success).to.be.true;
+        expect(statusSets().pop().args[0]).to.include({ syncFailed: false });
+        expect(messages().pop()).to.include("Bookmarks changed during sync");
+      });
+    });
+  });
+
+  describe("Proceed", () => {
+    const config = { url: "http://dav/bm.json", username: "u", password: "p" };
+    const snapshot = [
+      { title: "", path: [] },
+      { title: "Toolbar", index: 0, path: [] },
+    ];
+    const noChanges = { insertions: [], deletions: [], updates: [] };
+    const putCalls = () =>
+      global.fetch.getCalls().filter((c) => c.args[1] && c.args[1].method === "PUT");
+
+    beforeEach(() => {
+      browser.runtime.getURL.returns("mockedURL");
+      browser.tabs.query.resolves([]);
+      browser.tabs.create.resolves({ id: 1 });
+      browser.tabs.get.resolves(null);
+      browser.tabs.update.resolves();
+      browser.tabs.remove.resolves();
+      browser.storage.local.remove.resolves();
+      browser.bookmarks.getTree.resolves([
+        { id: "root", title: "", children: [{ id: "tb", title: "Toolbar", index: 0, children: [] }] },
+      ]);
+      browser.bookmarks.search.resolves([]);
+      browser.storage.local.get.resolves({ lastSyncedState: snapshot, tombstones: [] });
+      global.fetch.callsFake(async (url, opts) => {
+        if (opts && opts.method === "PUT") return { ok: true, status: 201 };
+        return { status: 200, ok: true, text: async () => JSON.stringify(snapshot) };
+      });
+    });
+
+    const showPage = () =>
+      displayConfirmationPage(
+        { localChanges: noChanges, remoteChanges: noChanges },
+        "Sync",
+        [],
+        snapshot,
+      );
+
+    it("a double click applies the changes once", async () => {
+      await showPage();
+
+      const [first, second] = await Promise.all([
+        runExclusive(() => handleSync(config)),
+        runExclusive(() => handleSync(config)),
+      ]);
+
+      expect(first.success).to.be.true;
+      expect(second).to.include({ success: false, expired: true });
+      expect(putCalls()).to.have.lengthOf(1);
+    });
+
+    it("after refused changes a second click does not apply them again", async () => {
+      await displayConfirmationPage(
+        {
+          localChanges: {
+            ...noChanges,
+            insertions: [{ title: "Y", url: "http://y.com", path: ["Toolbar"], index: 0 }],
+          },
+          remoteChanges: noChanges,
+        },
+        "Sync",
+        [],
+        snapshot,
+      );
+      browser.bookmarks.create.rejects(new Error("parentGuid must be a folder"));
+
+      const first = await handleSync(config);
+      const second = await handleSync(config);
+
+      expect(first.failures).to.have.lengthOf(1);
+      expect(second.expired).to.be.true;
+      expect(browser.bookmarks.create.calledOnce).to.be.true;
+      expect(putCalls()).to.be.empty;
+    });
+
+    it("a page without changes behind it (restored tab) touches nothing", async () => {
+      await showPage();
+      await handleSync(config);
+      global.fetch.resetHistory();
+
+      const result = await handleSync(config);
+
+      expect(result.expired).to.be.true;
+      expect(global.fetch.called, "WebDAV not contacted").to.be.false;
+    });
+
+    it("after a network error Proceed can be tried again", async () => {
+      await showPage();
+      let online = false;
+      global.fetch.callsFake(async (url, opts) => {
+        if (!online) throw new TypeError("NetworkError when attempting to fetch resource.");
+        if (opts && opts.method === "PUT") return { ok: true, status: 201 };
+        return { status: 200, ok: true, text: async () => JSON.stringify(snapshot) };
+      });
+
+      const failed = await handleSync(config);
+      expect(failed.success).to.be.false;
+      expect(failed.error).to.include("NetworkError");
+
+      online = true;
+      const retried = await handleSync(config);
+
+      expect(retried.success).to.be.true;
+      expect(putCalls()).to.have.lengthOf(1);
+    });
+  });
+
+  // ============================================
+  // Firefox in different languages
+  // ============================================
+
+  describe("machines with Firefox in different languages", () => {
+    const config = { url: "http://dav/bm.json", username: "u", password: "p" };
+    let clock;
+    const putCalls = () =>
+      global.fetch.getCalls().filter((c) => c.args[1] && c.args[1].method === "PUT");
+    const savedTombstones = () =>
+      browser.storage.local.set.getCalls().filter((c) => "tombstones" in c.args[0]);
+
+    // This machine: German Firefox with X in the toolbar
+    const germanTree = (...toolbarChildren) => [
+      {
+        id: "root________",
+        title: "",
+        children: [
+          { id: "menu________", title: "Lesezeichen-Menü", index: 0, children: [] },
+          {
+            id: "toolbar_____",
+            title: "Lesezeichen-Symbolleiste",
+            index: 1,
+            children: [{ id: "x", title: "X", url: "http://x.com", index: 0 }, ...toolbarChildren],
+          },
+          { id: "unfiled_____", title: "Weitere Lesezeichen", index: 2, children: [] },
+          { id: "mobile______", title: "Mobile Lesezeichen", index: 3, children: [] },
+        ],
+      },
+    ];
+    // The same bookmarks as stored, with the given root folder names
+    const stateWith = (menu, toolbar, other, mobile) => [
+      { title: "", path: [] },
+      { title: menu, index: 0, path: [] },
+      { title: toolbar, index: 1, path: [] },
+      { title: "X", index: 0, path: [toolbar], url: "http://x.com" },
+      { title: other, index: 2, path: [] },
+      { title: mobile, index: 3, path: [] },
+    ];
+    const german = stateWith(
+      "Lesezeichen-Menü",
+      "Lesezeichen-Symbolleiste",
+      "Weitere Lesezeichen",
+      "Mobile Lesezeichen",
+    );
+    const english = stateWith(
+      "Bookmarks Menu",
+      "Bookmarks Toolbar",
+      "Other Bookmarks",
+      "Mobile Bookmarks",
+    );
+
+    function setup({ baseline, remote, tombstones = [] }) {
+      browser.tabs.create.reset();
+      browser.runtime.getURL.returns("mockedURL");
+      browser.tabs.query.resolves([]);
+      browser.tabs.create.resolves({ id: 1 });
+      browser.tabs.get.resolves(null);
+      browser.tabs.update.resolves();
+      browser.tabs.remove.resolves();
+      browser.storage.local.remove.resolves();
+      browser.storage.sync.get.resolves({});
+      browser.bookmarks.getTree.resolves(germanTree());
+      browser.bookmarks.search.resolves([]);
+      browser.storage.local.get.resolves({ lastSyncedState: baseline, tombstones });
+      global.fetch.callsFake(async (url, opts) => {
+        if (opts && opts.method === "PUT") return { ok: true, status: 201 };
+        return { status: 200, ok: true, text: async () => JSON.stringify(remote) };
+      });
+    }
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
+    it("after the update a German machine sees no changes in its own old files", async () => {
+      const oldTombstone = { ...tomb({ title: "Old", url: "http://old.com", path: ["Lesezeichen-Symbolleiste"], index: 3 }) };
+      setup({ baseline: german, remote: [...german, oldTombstone] });
+
+      const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(result.success).to.be.true;
+      expect(browser.tabs.create.called, "nothing to confirm").to.be.false;
+      expect(browser.bookmarks.create.called || browser.bookmarks.remove.called || browser.bookmarks.move.called).to.be.false;
+      // The file is converted to the English names once
+      expect(putCalls()).to.have.lengthOf(1);
+      const written = putCalls()[0].args[1].body;
+      expect(written).to.not.include("Lesezeichen");
+      expect(JSON.parse(written)).to.deep.include({ title: "X", index: 0, path: ["Bookmarks Toolbar"], url: "http://x.com" });
+      expect(savedTombstones().pop().args[0].tombstones[0].path).to.deep.equal(["Bookmarks Toolbar"]);
+    });
+
+    it("a bookmark from an English machine lands in this toolbar, not in a new folder", async () => {
+      const z = { title: "Z", index: 1, path: ["Bookmarks Toolbar"], url: "http://z.com" };
+      setup({ baseline: english, remote: [...english, z] });
+
+      const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(result.success).to.be.true;
+      expect(browser.bookmarks.create.calledOnce).to.be.true;
+      expect(browser.bookmarks.create.firstCall.args[0]).to.include({
+        parentId: "toolbar_____",
+        title: "Z",
+      });
+      expect(putCalls()).to.have.lengthOf(1);
+      expect(putCalls()[0].args[1].body).to.not.include("Lesezeichen");
+    });
+
+    it("this machine's new bookmark reaches WebDAV under the English name", async () => {
+      setup({ baseline: english, remote: english });
+      browser.bookmarks.getTree.resolves(
+        germanTree({ id: "y", title: "Y", url: "http://y.com", index: 1 }),
+      );
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      const written = JSON.parse(putCalls()[0].args[1].body);
+      expect(written).to.deep.include({ title: "Y", index: 1, path: ["Bookmarks Toolbar"], url: "http://y.com" });
+      expect(JSON.stringify(written)).to.not.include("Lesezeichen");
+    });
+  });
+
+  // ============================================
+  // Root folder positions and folders without a name
+  // ============================================
+
+  describe("what other profiles and earlier versions wrote", () => {
+    const config = { url: "http://dav/bm.json", username: "u", password: "p" };
+    let clock;
+    const putCalls = () =>
+      global.fetch.getCalls().filter((c) => c.args[1] && c.args[1].method === "PUT");
+    const statusSets = () =>
+      browser.storage.local.set.getCalls().filter((c) => "syncFailed" in c.args[0]);
+    // This profile: Firefox numbers Other Bookmarks 3 and Mobile Bookmarks 4
+    const tree = (...toolbarChildren) => [
+      {
+        id: "root________",
+        title: "",
+        children: [
+          { id: "menu________", title: "Bookmarks Menu", index: 0, children: [] },
+          {
+            id: "toolbar_____",
+            title: "Bookmarks Toolbar",
+            index: 1,
+            children: [{ id: "x", title: "X", url: "http://x.com", index: 0 }, ...toolbarChildren],
+          },
+          { id: "unfiled_____", title: "Other Bookmarks", index: 3, children: [] },
+          { id: "mobile______", title: "Mobile Bookmarks", index: 4, children: [] },
+        ],
+      },
+    ];
+    const x = { title: "X", index: 0, path: ["Bookmarks Toolbar"], url: "http://x.com" };
+    const stateWithRootsAt = (other, mobile, ...rest) => [
+      { title: "", path: [] },
+      { title: "Bookmarks Menu", index: 0, path: [] },
+      { title: "Bookmarks Toolbar", index: 1, path: [] },
+      x,
+      { title: "Other Bookmarks", index: other, path: [] },
+      { title: "Mobile Bookmarks", index: mobile, path: [] },
+      ...rest,
+    ];
+
+    function setup({ localTree, baseline, remote }) {
+      browser.tabs.create.reset();
+      browser.runtime.getURL.returns("mockedURL");
+      browser.tabs.query.resolves([]);
+      browser.tabs.create.resolves({ id: 1 });
+      browser.tabs.get.resolves(null);
+      browser.tabs.update.resolves();
+      browser.tabs.remove.resolves();
+      browser.storage.local.remove.resolves();
+      browser.storage.sync.get.resolves({});
+      browser.bookmarks.getTree.resolves(localTree);
+      const byId = {};
+      const walk = (node, parentId) => {
+        byId[node.id] = { ...node, parentId };
+        (node.children || []).forEach((child) => walk(child, node.id));
+      };
+      walk(localTree[0], undefined);
+      browser.bookmarks.get.callsFake(async (id) => [byId[id]]);
+      browser.bookmarks.search.callsFake(async (q) =>
+        Object.values(byId).filter((n) => (q.url || q.query ? n.url === (q.url || q.query) : n.title === q.title)),
+      );
+      browser.bookmarks.move.rejects(new Error("It's not possible to move Places root folders."));
+      browser.storage.local.get.resolves({ lastSyncedState: baseline, tombstones: [] });
+      global.fetch.callsFake(async (url, opts) => {
+        if (opts && opts.method === "PUT") return { ok: true, status: 201 };
+        return { status: 200, ok: true, text: async () => JSON.stringify(remote) };
+      });
+    }
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    });
+
+    afterEach(() => {
+      clock.restore();
+    });
+
+    it("root folders at other positions in another profile's file are no change", async () => {
+      // As an earlier version writes them: Firefox's numbers of that profile.
+      // Rewriting the file with fixed positions would make the two versions
+      // take turns rewriting it.
+      setup({ localTree: tree(), baseline: stateWithRootsAt(2, 3), remote: stateWithRootsAt(5, 6) });
+
+      const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(result.success).to.be.true;
+      expect(browser.bookmarks.move.called, "no root folder moved").to.be.false;
+      expect(putCalls(), "nothing to write").to.be.empty;
+    });
+
+    it("a real change next to them goes through, with root folders at fixed positions", async () => {
+      const z = { title: "Z", index: 1, path: ["Bookmarks Toolbar"], url: "http://z.com" };
+      setup({ localTree: tree(), baseline: stateWithRootsAt(3, 4), remote: stateWithRootsAt(5, 6, z) });
+
+      const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(result.success, JSON.stringify(result)).to.be.true;
+      expect(browser.bookmarks.create.calledWithMatch({ title: "Z" })).to.be.true;
+      expect(browser.bookmarks.move.called).to.be.false;
+      const written = JSON.parse(putCalls()[0].args[1].body);
+      expect(written.filter((b) => b.path.length === 0 && b.title).map((b) => b.index)).to.deep.equal([0, 1, 2, 3]);
+    });
+
+    it("a folder without a name stays here and out of the file, also when an earlier version wrote it", async () => {
+      const untitled = { id: "untitled", title: "", index: 1, children: [{ id: "u", title: "U", url: "http://u.com", index: 0 }] };
+      const y = { id: "y", title: "Y", url: "http://y.com", index: 2 };
+      // An earlier version put the folder in the file, and U at the top level
+      const oldFile = stateWithRootsAt(2, 3,
+        { title: "", index: 1, path: ["Bookmarks Toolbar"] },
+        { title: "U", index: 0, path: [], url: "http://u.com" },
+      );
+      setup({ localTree: tree(untitled, y), baseline: oldFile, remote: oldFile });
+
+      const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(result.success, JSON.stringify(result)).to.be.true;
+      expect(statusSets().pop().args[0].syncFailed).to.be.false;
+      expect(browser.bookmarks.create.called || browser.bookmarks.remove.called || browser.bookmarks.removeTree.called).to.be.false;
+      const written = JSON.parse(putCalls()[0].args[1].body);
+      expect(written.map((b) => b.title)).to.include("Y");
+      expect(written.filter((b) => b.title === "U" || (b.title === "" && b.path.length > 0))).to.be.empty;
     });
   });
 });

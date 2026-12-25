@@ -36,6 +36,13 @@ global.browser = {
     sync: {
       get: sinon.stub(),
     },
+    onChanged: {
+      addListener: sinon.stub(),
+    },
+  },
+  browserAction: {
+    setBadgeText: sinon.stub().resolves(),
+    setBadgeBackgroundColor: sinon.stub().resolves(),
   },
   runtime: {
     getURL: sinon.stub().returns("mockedURL"),

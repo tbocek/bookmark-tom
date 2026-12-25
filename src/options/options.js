@@ -1,21 +1,25 @@
-async function fetchBookmarksFromWebDAV(url, username, password) {
-  const headers = new Headers();
-  headers.set("Authorization", "Basic " + btoa(username + ":" + password));
-  headers.set("X-Extension-Request", "bookmark");
+// createWebDAVHeaders, withTimeout and describeTimeout come from webdav.js
 
-  const response = await fetch(url, {
-    headers: headers,
-    credentials: "omit",
-  });
-  if (response.status === 404) {
-    //its empty on the remote site
-    return true;
+/**
+ * Can the WebDAV file be reached with these settings? A missing file is fine:
+ * the first sync creates it. Throws on network, auth and server errors.
+ */
+async function testWebDAVConnection(url, username, password) {
+  let response;
+  try {
+    response = await fetch(
+      url,
+      withTimeout({
+        headers: createWebDAVHeaders(username, password),
+        credentials: "omit",
+      }),
+    );
+  } catch (error) {
+    throw describeTimeout(error);
   }
-
-  if (!response.ok) {
+  if (response.status !== 404 && !response.ok) {
     throw new Error(`HTTP error! status: ${response.status}`);
   }
-  return true;
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -26,6 +30,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const checkIntervalMinutesInput = document.getElementById(
     "checkIntervalMinutes",
   );
+  const confirmModeSelect = document.getElementById("confirm-mode");
   const statusDiv = document.getElementById("status");
   const errorDiv = document.getElementById("error");
   const testButton = document.getElementById("test-button");
@@ -45,12 +50,15 @@ document.addEventListener("DOMContentLoaded", () => {
       "webdavUsername",
       "webdavPassword",
       "checkIntervalMinutes",
+      "confirmMode",
     ])
     .then((config) => {
       webdavUrlInput.value = config.webdavUrl || "";
       usernameInput.value = config.webdavUsername || "";
       passwordInput.value = config.webdavPassword || "";
       checkIntervalMinutesInput.value = config.checkIntervalMinutes || "";
+      confirmModeSelect.value =
+        config.confirmMode === "always" ? "always" : "removals";
     });
 
   // Load and display tombstone count
@@ -58,7 +66,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const storage = await browser.storage.local.get(["tombstones"]);
     const tombstones = storage.tombstones || [];
     const count = tombstones.length;
-    tombstoneCountSpan.textContent = `(${count} tombstone${count !== 1 ? "s" : ""})`;
+    tombstoneCountSpan.textContent = `${count} stored`;
   }
 
   updateTombstoneCount();
@@ -69,11 +77,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function storeConfiguration() {
     statusDiv.innerText = "";
+    errorDiv.textContent = "";
 
     const webdavUrl = webdavUrlInput.value;
     const username = usernameInput.value;
     const password = passwordInput.value;
     const checkIntervalMinutes = checkIntervalMinutesInput.value;
+    const confirmMode = confirmModeSelect.value;
 
     browser.storage.sync
       .set({
@@ -81,6 +91,7 @@ document.addEventListener("DOMContentLoaded", () => {
         webdavUsername: username,
         webdavPassword: password,
         checkIntervalMinutes: checkIntervalMinutes,
+        confirmMode,
       })
       .then(() => {
         statusDiv.innerText += "Configuration saved.";
@@ -90,6 +101,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   testButton.addEventListener("click", async () => {
     statusDiv.innerText = "";
+    errorDiv.textContent = "";
 
     const webdavUrl = webdavUrlInput.value;
     const username = usernameInput.value;
@@ -97,19 +109,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
     try {
       spinner.classList.remove("hidden");
-      const success = await fetchBookmarksFromWebDAV(
-        webdavUrl,
-        username,
-        password,
-      );
-      if (success) {
-        storeConfiguration();
-        // Initialize lastSyncedState from remote
-        await browser.runtime.sendMessage({ command: "initializeFromRemote" });
-        statusDiv.innerText = "Connection successfully tested. ";
-      } else {
-        throw new Error("Failed to connect to WebDAV server.");
+      await testWebDAVConnection(webdavUrl, username, password);
+      storeConfiguration();
+      // Initialize lastSyncedState from remote. A missing or empty file
+      // is fine (first machine); an unreadable one is reported.
+      const init = await browser.runtime.sendMessage({
+        command: "initializeFromRemote",
+      });
+      if (init && init.error) {
+        throw new Error(`Connected, but the file could not be read: ${init.error}`);
       }
+      statusDiv.innerText = "Connection successfully tested.";
     } catch (error) {
       console.error(error);
       errorDiv.textContent = `Error: ${error.message}`;
@@ -124,6 +134,7 @@ document.addEventListener("DOMContentLoaded", () => {
       webdavUsername: usernameInput.value,
       webdavPassword: passwordInput.value,
       checkIntervalMinutes: checkIntervalMinutesInput.value,
+      confirmMode: confirmModeSelect.value,
     };
     const configStr = JSON.stringify(config);
     const blob = new Blob([configStr], { type: "application/json" });
@@ -150,6 +161,8 @@ document.addEventListener("DOMContentLoaded", () => {
         usernameInput.value = config.webdavUsername || "";
         passwordInput.value = config.webdavPassword || "";
         checkIntervalMinutesInput.value = config.checkIntervalMinutes || "";
+        confirmModeSelect.value =
+          config.confirmMode === "always" ? "always" : "removals";
         browser.storage.sync.set(config).then(() => {
           statusDiv.innerText = "Configuration loaded and saved.";
         });
@@ -161,6 +174,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   clearTombstonesButton.addEventListener("click", async () => {
     const maxAgeDays = parseInt(tombstoneAgeSelect.value, 10);
+    statusDiv.innerText = "";
+    errorDiv.textContent = "";
 
     try {
       const result = await browser.runtime.sendMessage({
@@ -173,16 +188,60 @@ document.addEventListener("DOMContentLoaded", () => {
           result.clearedLocal + result.clearedBaseline + result.clearedRemote;
         statusDiv.innerText = `Cleared ${total} tombstone${total !== 1 ? "s" : ""} (${result.clearedLocal} local, ${result.clearedBaseline} baseline, ${result.clearedRemote} remote).`;
       } else {
-        statusDiv.innerText = `Failed to clear tombstones: ${result?.error || "unknown error"}`;
+        errorDiv.textContent = `Failed to clear tombstones: ${result?.error || "unknown error"}`;
       }
     } catch (error) {
-      statusDiv.innerText = `Failed to clear tombstones: ${error.message}`;
+      errorDiv.textContent = `Failed to clear tombstones: ${error.message}`;
+    }
+  });
+
+  // "This version is master": overwrite WebDAV with this browser's bookmarks.
+  // Destructive for the remote, so the first click only arms the button.
+  const forcePushButton = document.getElementById("force-push-button");
+  const forcePushLabel = forcePushButton.querySelector(".button-text");
+  const forcePushIdleText = forcePushLabel.textContent;
+  let forcePushDisarm = null;
+
+  function resetForcePushButton() {
+    clearTimeout(forcePushDisarm);
+    forcePushDisarm = null;
+    forcePushButton.classList.remove("armed");
+    forcePushLabel.textContent = forcePushIdleText;
+  }
+
+  forcePushButton.addEventListener("click", async () => {
+    if (!forcePushDisarm) {
+      forcePushButton.classList.add("armed");
+      forcePushLabel.textContent = "Click again to overwrite WebDAV";
+      forcePushDisarm = setTimeout(resetForcePushButton, 5000);
+      return;
+    }
+
+    resetForcePushButton();
+    forcePushButton.disabled = true;
+    statusDiv.innerText = "";
+    errorDiv.textContent = "";
+    try {
+      const result = await browser.runtime.sendMessage({
+        command: "forcePushLocal",
+      });
+      if (result && result.success) {
+        statusDiv.innerText = `Pushed ${result.bookmarks} entries to WebDAV as master (${result.tombstones} tombstone${result.tombstones !== 1 ? "s" : ""}).`;
+        await updateTombstoneCount();
+      } else {
+        errorDiv.textContent = `Push failed: ${result?.error || "unknown error"}`;
+      }
+    } catch (error) {
+      errorDiv.textContent = `Push failed: ${error.message}`;
+    } finally {
+      forcePushButton.disabled = false;
     }
   });
 
   // Debug logs button
   const showDebugLogsButton = document.getElementById("show-debug-logs-button");
   showDebugLogsButton.addEventListener("click", async () => {
+    errorDiv.textContent = "";
     try {
       const logs = await browser.runtime.sendMessage({
         command: "getDebugLogs",
@@ -205,12 +264,12 @@ document.addEventListener("DOMContentLoaded", () => {
         console.log("remote.ins:", log.changes.remoteIns);
         console.log("remote.del:", log.changes.remoteDel);
         console.log("remote.upd:", log.changes.remoteUpd);
-        console.log("conflicts:", log.conflicts);
         console.log("=== END LOG ===\n");
       });
       statusDiv.innerText = `Printed ${logs.length} log(s) to console.`;
     } catch (error) {
-      statusDiv.innerText = `Failed to get debug logs: ${error.message}`;
+      statusDiv.innerText = "";
+      errorDiv.textContent = `Failed to get debug logs: ${error.message}`;
     }
   });
 });

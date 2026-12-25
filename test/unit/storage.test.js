@@ -4,13 +4,9 @@ import { loadModule } from "../setup.js";
 
 const mod = loadModule("src/storage.js");
 const {
-  getBookmarkIdMap,
-  saveBookmarkIdMap,
-  initializeBookmarkIdMap,
-  recordChange,
   getLocalTombstones,
   saveLocalTombstones,
-  addLocalTombstone,
+  addLocalTombstones,
   addLocalTombstoneDirectly,
   removeLocalTombstonesForPath,
   getLastSyncedState,
@@ -32,234 +28,6 @@ describe("Storage Module", () => {
     browser.storage.local.get.resolves({});
     browser.storage.local.set.resolves();
     browser.storage.local.remove.resolves();
-  });
-
-  // ============================================
-  // getBookmarkIdMap / saveBookmarkIdMap
-  // ============================================
-
-  describe("getBookmarkIdMap()", () => {
-    it("returns empty object when no map stored", async () => {
-      browser.storage.local.get.resolves({});
-      const map = await getBookmarkIdMap();
-      expect(map).to.deep.equal({});
-    });
-
-    it("returns stored map", async () => {
-      const stored = {
-        id1: { title: "X", path: ["Toolbar"], url: "http://x.com", index: 0 },
-      };
-      browser.storage.local.get.resolves({ bookmarkIdMap: stored });
-      const map = await getBookmarkIdMap();
-      expect(map).to.deep.equal(stored);
-    });
-  });
-
-  describe("saveBookmarkIdMap()", () => {
-    it("saves map to storage", async () => {
-      const map = { id1: { title: "X" } };
-      await saveBookmarkIdMap(map);
-      expect(browser.storage.local.set.calledOnce).to.be.true;
-      expect(browser.storage.local.set.firstCall.args[0]).to.deep.equal({
-        bookmarkIdMap: map,
-      });
-    });
-  });
-
-  // ============================================
-  // initializeBookmarkIdMap
-  // ============================================
-
-  describe("initializeBookmarkIdMap()", () => {
-    it("walks bookmark tree and builds map", async () => {
-      browser.bookmarks.getTree.resolves([
-        {
-          id: "root",
-          title: "",
-          children: [
-            {
-              id: "toolbar",
-              title: "Bookmarks Toolbar",
-              index: 0,
-              children: [
-                {
-                  id: "bm1",
-                  title: "Google",
-                  url: "http://google.com",
-                  index: 0,
-                },
-                {
-                  id: "folder1",
-                  title: "News",
-                  index: 1,
-                  children: [
-                    {
-                      id: "bm2",
-                      title: "BBC",
-                      url: "http://bbc.com",
-                      index: 0,
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-      ]);
-
-      await initializeBookmarkIdMap();
-
-      expect(browser.storage.local.set.calledOnce).to.be.true;
-      const savedMap =
-        browser.storage.local.set.firstCall.args[0].bookmarkIdMap;
-
-      expect(savedMap["bm1"]).to.deep.include({
-        title: "Google",
-        url: "http://google.com",
-        path: ["Bookmarks Toolbar"],
-      });
-      expect(savedMap["bm2"]).to.deep.include({
-        title: "BBC",
-        url: "http://bbc.com",
-        path: ["Bookmarks Toolbar", "News"],
-      });
-      expect(savedMap["folder1"]).to.deep.include({
-        title: "News",
-        path: ["Bookmarks Toolbar"],
-      });
-    });
-  });
-
-  // ============================================
-  // recordChange
-  // ============================================
-
-  describe("recordChange()", () => {
-    const mockGetPath = sinon.stub().resolves(["Toolbar"]);
-
-    beforeEach(() => {
-      mockGetPath.resetHistory();
-      mockGetPath.resolves(["Toolbar"]);
-    });
-
-    it("skips when syncInProgress is true", async () => {
-      browser.storage.local.get.resolves({ bookmarkIdMap: {} });
-      await recordChange(
-        "created",
-        "id1",
-        { parentId: "p1", title: "X", url: "http://x.com", index: 0 },
-        mockGetPath,
-        true,
-      );
-      // Should not save
-      expect(browser.storage.local.set.called).to.be.false;
-    });
-
-    it("records 'created' change", async () => {
-      browser.storage.local.get.resolves({ bookmarkIdMap: {} });
-      await recordChange(
-        "created",
-        "id1",
-        { parentId: "p1", title: "X", url: "http://x.com", index: 0 },
-        mockGetPath,
-        false,
-      );
-
-      expect(browser.storage.local.set.calledOnce).to.be.true;
-      const savedMap =
-        browser.storage.local.set.firstCall.args[0].bookmarkIdMap;
-      expect(savedMap["id1"]).to.deep.include({
-        title: "X",
-        url: "http://x.com",
-        path: ["Toolbar"],
-        index: 0,
-      });
-    });
-
-    it("records 'changed' - updates existing entry", async () => {
-      const existing = {
-        id1: {
-          title: "Old",
-          path: ["Toolbar"],
-          url: "http://old.com",
-          index: 0,
-        },
-      };
-      browser.storage.local.get.resolves({ bookmarkIdMap: existing });
-
-      await recordChange(
-        "changed",
-        "id1",
-        { title: "New", url: "http://new.com" },
-        mockGetPath,
-        false,
-      );
-
-      const savedMap =
-        browser.storage.local.set.firstCall.args[0].bookmarkIdMap;
-      expect(savedMap["id1"].title).to.equal("New");
-      expect(savedMap["id1"].url).to.equal("http://new.com");
-      expect(savedMap["id1"].path).to.deep.equal(["Toolbar"]); // path unchanged
-    });
-
-    it("records 'changed' - falls back to browser.bookmarks.get for unknown id", async () => {
-      browser.storage.local.get.resolves({ bookmarkIdMap: {} });
-      browser.bookmarks.get.resolves([
-        {
-          id: "id1",
-          title: "X",
-          url: "http://x.com",
-          parentId: "p1",
-          index: 0,
-        },
-      ]);
-      mockGetPath.withArgs("p1").resolves(["Toolbar"]);
-
-      await recordChange("changed", "id1", { title: "X" }, mockGetPath, false);
-
-      const savedMap =
-        browser.storage.local.set.firstCall.args[0].bookmarkIdMap;
-      expect(savedMap["id1"]).to.deep.include({
-        title: "X",
-        url: "http://x.com",
-      });
-    });
-
-    it("records 'moved' change", async () => {
-      const existing = {
-        id1: { title: "X", path: ["OldPath"], url: "http://x.com", index: 0 },
-      };
-      browser.storage.local.get.resolves({ bookmarkIdMap: existing });
-      mockGetPath.resolves(["NewPath"]);
-
-      await recordChange(
-        "moved",
-        "id1",
-        { parentId: "p2", index: 3 },
-        mockGetPath,
-        false,
-      );
-
-      const savedMap =
-        browser.storage.local.set.firstCall.args[0].bookmarkIdMap;
-      expect(savedMap["id1"].path).to.deep.equal(["NewPath"]);
-      expect(savedMap["id1"].index).to.equal(3);
-    });
-
-    it("records 'removed' change", async () => {
-      const existing = {
-        id1: { title: "X", path: ["Toolbar"], url: "http://x.com", index: 0 },
-        id2: { title: "Y", path: ["Toolbar"], url: "http://y.com", index: 1 },
-      };
-      browser.storage.local.get.resolves({ bookmarkIdMap: existing });
-
-      await recordChange("removed", "id1", {}, mockGetPath, false);
-
-      const savedMap =
-        browser.storage.local.set.firstCall.args[0].bookmarkIdMap;
-      expect(savedMap["id1"]).to.be.undefined;
-      expect(savedMap["id2"]).to.exist;
-    });
   });
 
   // ============================================
@@ -290,43 +58,26 @@ describe("Storage Module", () => {
     });
   });
 
-  describe("addLocalTombstone()", () => {
-    it("adds new tombstone when not duplicate", async () => {
-      browser.storage.local.get.resolves({ tombstones: [] });
-      const mockCreate = (bm) => ({
-        ...bm,
-        deleted: true,
-        deletedAt: Date.now(),
-      });
-      const mockMatch = () => false; // no match = not duplicate
+  describe("addLocalTombstones()", () => {
+    const tomb = (title) => ({ title, url: `http://${title}.com`, path: ["Toolbar"], deleted: true });
+    const sameTitle = (a, b) => a.title === b.title;
 
-      await addLocalTombstone(
-        { title: "X", url: "http://x.com", path: ["Toolbar"] },
-        mockCreate,
-        mockMatch,
-      );
+    it("adds the new tombstones in one write, skipping those already there", async () => {
+      browser.storage.local.get.resolves({ tombstones: [tomb("a")] });
+
+      await addLocalTombstones([tomb("a"), tomb("b"), tomb("c")], sameTitle);
 
       expect(browser.storage.local.set.calledOnce).to.be.true;
       const saved = browser.storage.local.set.firstCall.args[0].tombstones;
-      expect(saved).to.have.lengthOf(1);
-      expect(saved[0].deleted).to.be.true;
+      expect(saved.map((t) => t.title)).to.deep.equal(["a", "b", "c"]);
     });
 
-    it("skips duplicate tombstone", async () => {
-      const existing = [
-        { title: "X", url: "http://x.com", path: ["Toolbar"], deleted: true },
-      ];
-      browser.storage.local.get.resolves({ tombstones: existing });
-      const mockCreate = (bm) => ({ ...bm, deleted: true });
-      const mockMatch = () => true; // match = duplicate
+    it("writes nothing when all are there or there are none", async () => {
+      browser.storage.local.get.resolves({ tombstones: [tomb("a")] });
 
-      await addLocalTombstone(
-        { title: "X", url: "http://x.com", path: ["Toolbar"] },
-        mockCreate,
-        mockMatch,
-      );
+      await addLocalTombstones([tomb("a")], sameTitle);
+      await addLocalTombstones([], sameTitle);
 
-      // Should not save (duplicate skipped)
       expect(browser.storage.local.set.called).to.be.false;
     });
   });

@@ -1,78 +1,173 @@
 <!doctype html>
 <html>
     <head>
-        <title>Extension Options</title>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Tom's Bookmark Saver - Options</title>
         <link rel="stylesheet" href="options.css" />
     </head>
     <body>
-        <h1>Configure WebDAV</h1>
-        <label for="webdav-url"
-            >WebDAV URL - (the URL of your WebDAV server, e.g. Nextcloud)</label
-        >
-        <input type="text" id="webdav-url" /><br />
-        <label for="username">Username</label>
-        <input type="text" id="username" /><br />
-        <label for="password">Password</label>
-        <input type="password" id="password" />
-        <label for="checkIntervalMinutes"
-            >Check WebDAV Interval (in minutes)</label
-        >
-        <input type="text" id="checkIntervalMinutes" />
-        <p>
-            (Attention: the downloaded config will contain your password in
-            clear text)
-        </p>
-        <div class="container">
-            <button id="save-button">
-                <span class="button-text">Save</span>
-            </button>
-            <button id="test-button">
-                <span class="button-text">Test</span>
-                <div id="spinner" class="spinner hidden"></div>
-            </button>
-            <button id="save-config-button">
-                <span class="button-text-black">Download Config</span>
-            </button>
-            <button id="load-config-button">
-                <span class="button-text-black">Load Config</span>
-            </button>
-        </div>
-        <div id="status" class="success"></div>
-        <div id="error" class="error"></div>
+        <main class="page">
+            <header class="page-header">
+                <img src="../icons/logo.svg" alt="" class="logo" />
+                <div>
+                    <h1>Tom's Bookmark Saver</h1>
+                    <p class="subtitle">
+                        Syncs your bookmarks with a JSON file on a WebDAV
+                        server.
+                    </p>
+                </div>
+            </header>
 
-        <h2>Tombstones</h2>
-        <p>
-            Tombstones track deleted bookmarks to sync deletions across devices.
-            <span id="tombstone-count">Loading...</span>
-        </p>
-        <div class="container">
-            <label for="tombstone-age">Clear tombstones older than:</label>
-            <select id="tombstone-age">
-                <option value="0">All (now)</option>
-                <option value="7">1 week</option>
-                <option value="30" selected>1 month</option>
-                <option value="365">1 year</option>
-            </select>
-            <button id="clear-tombstones-button">
-                <span class="button-text">Clear Tombstones</span>
-            </button>
-        </div>
+            <section class="card">
+                <h2>WebDAV connection</h2>
+                <div class="field">
+                    <label for="webdav-url">WebDAV URL</label>
+                    <input
+                        type="url"
+                        id="webdav-url"
+                        placeholder="https://cloud.example.com/remote.php/dav/files/me/bookmarks.json"
+                        spellcheck="false"
+                    />
+                    <p class="hint">
+                        Full URL of the bookmark file on your WebDAV server, for
+                        example Nextcloud.
+                    </p>
+                </div>
+                <div class="field-row">
+                    <div class="field">
+                        <label for="username">Username</label>
+                        <input
+                            type="text"
+                            id="username"
+                            autocomplete="username"
+                            spellcheck="false"
+                        />
+                    </div>
+                    <div class="field">
+                        <label for="password">Password</label>
+                        <input
+                            type="password"
+                            id="password"
+                            autocomplete="current-password"
+                        />
+                    </div>
+                </div>
+                <div class="field-row">
+                    <div class="field field-narrow">
+                        <label for="checkIntervalMinutes"
+                            >Check every (minutes)</label
+                        >
+                        <input
+                            type="text"
+                            id="checkIntervalMinutes"
+                            inputmode="numeric"
+                        />
+                    </div>
+                    <div class="field">
+                        <label for="confirm-mode"
+                            >Ask before applying sync changes</label
+                        >
+                        <select id="confirm-mode">
+                            <option value="removals">
+                                Only for removals or more than 10 changes
+                            </option>
+                            <option value="always">Always</option>
+                        </select>
+                        <p class="hint">
+                            Default: asks when a sync would remove bookmarks
+                            from this browser or change more than 10 at once.
+                            Position-only changes never ask.
+                        </p>
+                    </div>
+                </div>
+                <div class="actions">
+                    <button id="save-button" class="primary">
+                        <span class="button-text">Save</span>
+                    </button>
+                    <button id="test-button">
+                        <span class="button-text">Test connection</span>
+                        <span id="spinner" class="spinner hidden"></span>
+                    </button>
+                    <span class="push-right"></span>
+                    <button id="save-config-button" class="link">
+                        Download config
+                    </button>
+                    <button id="load-config-button" class="link">
+                        Load config
+                    </button>
+                </div>
+                <p class="hint">
+                    The downloaded config contains your password in clear text.
+                </p>
+            </section>
 
-        <h2>Debug</h2>
-        <p>
-            Show the last 3 sync logs in the browser console (open console first
-            with F12).
-        </p>
-        <div class="container">
-            <button id="show-debug-logs-button">
-                <span class="button-text">Show Debug Logs</span>
-            </button>
-        </div>
+            <section class="card">
+                <h2>
+                    Tombstones
+                    <span id="tombstone-count" class="count">Loading...</span>
+                </h2>
+                <p>
+                    Tombstones remember deleted bookmarks, so a deletion reaches
+                    your other machines. A machine that has not synced since a
+                    tombstone was cleared may bring that bookmark back.
+                </p>
+                <div class="actions">
+                    <label for="tombstone-age" class="inline-label"
+                        >Clear tombstones older than</label
+                    >
+                    <select id="tombstone-age">
+                        <option value="0">All (now)</option>
+                        <option value="7">1 week</option>
+                        <option value="30" selected>1 month</option>
+                        <option value="365">1 year</option>
+                    </select>
+                    <button id="clear-tombstones-button" class="warning">
+                        <span class="button-text">Clear</span>
+                    </button>
+                </div>
+            </section>
 
-        <p>
-            The source code is available on
-            <a href="https://github.com/tbocek/bookmark-tom">GitHub</a>.
-        </p>
+            <section class="card card-warning">
+                <h2>This version is master</h2>
+                <p>
+                    Overwrite WebDAV with the bookmarks of this browser, skipping
+                    the merge. Bookmarks that only exist on WebDAV are deleted
+                    there and on your other machines when they sync next.
+                </p>
+                <div class="actions">
+                    <button id="force-push-button" class="warning">
+                        <span class="button-text"
+                            >Push this version to WebDAV</span
+                        >
+                    </button>
+                </div>
+            </section>
+
+            <section class="card">
+                <h2>Debug</h2>
+                <p>
+                    Prints the last 3 sync logs to the browser console (open it
+                    first with F12).
+                </p>
+                <div class="actions">
+                    <button id="show-debug-logs-button">
+                        <span class="button-text">Show debug logs</span>
+                    </button>
+                </div>
+            </section>
+
+            <p class="page-footer">
+                The source code is available on
+                <a href="https://github.com/tbocek/bookmark-tom">GitHub</a>.
+            </p>
+
+            <div class="status-area" aria-live="polite">
+                <div id="status" class="success"></div>
+                <div id="error" class="error"></div>
+            </div>
+        </main>
+        <script src="../webdav.js"></script>
         <script src="options.js"></script>
     </body>
 </html>
