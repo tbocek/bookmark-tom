@@ -32,44 +32,6 @@ async function addLocalTombstones(newTombstones, matches) {
   }
 }
 
-/**
- * Add an already-created tombstone to local storage
- * @param {Object} tombstone - The tombstone object (already created via calcMove/createTombstone)
- * @param {Function} match3of4 - Function to check 3-of-4 match
- */
-async function addLocalTombstoneDirectly(tombstone, match3of4) {
-  const tombstones = await getLocalTombstones();
-  const exists = tombstones.some((t) => match3of4(tombstone, t));
-  if (!exists) {
-    tombstones.push(tombstone);
-    await saveLocalTombstones(tombstones);
-  }
-}
-
-/**
- * Remove tombstones for a folder path (when folder is revived)
- * @param {Array} pathArray - Folder path
- * @param {Function} arraysEqual - Function to compare arrays
- */
-async function removeLocalTombstonesForPath(pathArray, arraysEqual) {
-  const tombstones = await getLocalTombstones();
-  const filtered = tombstones.filter((t) => {
-    if (arraysEqual(t.path, pathArray)) {
-      return false;
-    }
-    if (t.path && t.path.length > pathArray.length) {
-      const isInside = pathArray.every((segment, i) => t.path[i] === segment);
-      if (isInside) {
-        return false;
-      }
-    }
-    return true;
-  });
-  if (filtered.length !== tombstones.length) {
-    await saveLocalTombstones(filtered);
-  }
-}
-
 // ============================================
 // LAST SYNCED STATE
 // ============================================
@@ -80,15 +42,7 @@ async function getLastSyncedState() {
 }
 
 async function saveLastSyncedState(state) {
-  // DEBUG: Uncomment to trace baseline saves
-  // console.log("=== DEBUG: saveLastSyncedState ===");
-  // console.log("Stack:", new Error().stack);
-  // console.log("State:", JSON.stringify(state));
-
-  await browser.storage.local.set({
-    lastSyncedState: state,
-    lastSyncTimestamp: Date.now(),
-  });
+  await browser.storage.local.set({ lastSyncedState: state });
 }
 
 // ============================================
@@ -116,27 +70,11 @@ async function getDebugLogs() {
 // EXPORTS
 // ============================================
 
-if (typeof module !== "undefined" && module.exports) {
-  module.exports = {
-    getLocalTombstones,
-    saveLocalTombstones,
-    addLocalTombstones,
-    addLocalTombstoneDirectly,
-    removeLocalTombstonesForPath,
-    getLastSyncedState,
-    saveLastSyncedState,
-    saveDebugLog,
-    getDebugLogs,
-  };
-}
-
 // For eval-based loading in tests
 ({
   getLocalTombstones,
   saveLocalTombstones,
   addLocalTombstones,
-  addLocalTombstoneDirectly,
-  removeLocalTombstonesForPath,
   getLastSyncedState,
   saveLastSyncedState,
   saveDebugLog,

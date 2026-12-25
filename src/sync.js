@@ -2,14 +2,16 @@
  * Bookmark Sync Algorithm - 3-State Design with 3-of-3 Matching
  *
  * States:
- * - oldRemoteState: Snapshot of remote at last successful sync (includes tombstones)
+ * - oldRemoteState: the baseline, the bookmarks as this browser and WebDAV
+ *   agreed on them at the last successful sync (no tombstones)
  * - currentLocalState: Current local bookmarks (includes tombstones)
  * - currentRemoteState: Fresh remote state fetched at sync time (includes tombstones)
  *
  * Internal Logic (3-of-3 matching - ignores index):
  * - Two bookmarks are the "same" if title, url, and path match (index ignored)
  * - This allows index shifts (reordering) to not create "new" bookmarks
- * - Duplicates (same title, url, path) should be removed by the caller
+ * - Second copies (same title, url, path) are left out when the bookmarks are
+ *   read (retrieveLocalBookmarks)
  *
  * Sync Flow:
  * 1. Categorize changes on each side (unchanged, deleted, added)
@@ -50,42 +52,10 @@ function bookmarksEqual(a, b) {
 }
 
 /**
- * Check if two bookmarks match exactly (4-of-4, including index)
- * Used for UI display and precise matching when needed
- */
-function bookmarksEqualExact(a, b) {
-  return (
-    a.title === b.title &&
-    (a.url || "") === (b.url || "") &&
-    arraysEqual(a.path, b.path) &&
-    a.index === b.index
-  );
-}
-
-/**
- * Check if two bookmarks match by 3-of-4 (for UI grouping only)
- */
-function match3of4(a, b) {
-  let matches = 0;
-  if (a.title === b.title) matches++;
-  if ((a.url || "") === (b.url || "")) matches++;
-  if (arraysEqual(a.path, b.path)) matches++;
-  if (a.index === b.index) matches++;
-  return matches >= 3;
-}
-
-/**
  * Find match in list (3-of-3)
  */
 function findExact(bookmark, list) {
   return list.find((b) => bookmarksEqual(bookmark, b));
-}
-
-/**
- * Find 3-of-4 match in list (for UI grouping only)
- */
-function find3of4(bookmark, list) {
-  return list.find((b) => match3of4(bookmark, b));
 }
 
 function isTombstone(bm) {
@@ -113,22 +83,6 @@ function createTombstone(bookmark) {
     deleted: true,
     deletedAt: Date.now(),
   };
-}
-
-/**
- * Calculate the tombstone needed when a bookmark is moved.
- * A move is internally an insert at new location + delete at old location.
- * This function creates the tombstone for the old location.
- *
- * @param {Object} oldBookmark - The bookmark at its OLD location (before move)
- *   - title: string
- *   - url: string (optional for folders)
- *   - path: array
- *   - index: number
- * @returns {Object} tombstone for the old location
- */
-function calcMove(oldBookmark) {
-  return createTombstone(oldBookmark);
 }
 
 // ============================================
@@ -207,10 +161,13 @@ function rootFolderIndex(id) {
  * it? Folders without a name are not synced: a path cannot name them, so
  * earlier versions put their contents into the folder above (and, under a
  * root folder, at the top level, where Firefox allows only its root folders).
- * The entry for the tree root itself (no title, no path) stays.
+ * The entry for the tree root itself (no title, no path) stays. Separators
+ * are not synced either; earlier versions wrote them as bookmarks without a
+ * title and with the url "data:".
  */
 function isSyncableEntry(entry) {
   const path = entry.path || [];
+  if (entry.url === "data:" && entry.title === "") return false;
   if (path.includes("")) return false;
   if (!entry.url && entry.title === "" && path.length > 0) return false;
   if (entry.url && path.length === 0) return false;
@@ -238,36 +195,57 @@ function normalizeStoredState(state, translatedToSync) {
     });
 }
 
+/**
+ * The baseline after a sync changed the bookmarks here but could not save
+ * what it wrote (the write failed or did not happen). What it pulled is on
+ * both sides now; left out of the baseline, a deletion of it on another
+ * machine would look like an addition here and be pushed back. Local changes
+ * not written yet stay out, and so does what failed: the next sync tries it
+ * again.
+ *
+ * @param {Array} baseline - The baseline the changes were computed from
+ * @param {Object} localChanges - The changes the sync made here
+ * @param {Array} snapshot - The bookmarks here afterwards
+ * @param {Array} failures - The changes Firefox refused ({ title, url, path })
+ * @returns {Array}
+ */
+function baselineAfterApply(baseline, localChanges, snapshot, failures) {
+  const failed = new Set(failures.map(bookmarkKey));
+  const present = new Set(snapshot.map(bookmarkKey));
+  // A deletion that did not happen (refused, or its folder was kept) stays
+  const gone = new Set(
+    (localChanges.deletions || [])
+      .map(bookmarkKey)
+      .filter((key) => !present.has(key)),
+  );
+  const result = baseline.filter((entry) => !gone.has(bookmarkKey(entry)));
+  const put = (entry) => {
+    const key = bookmarkKey(entry);
+    if (failed.has(key)) return;
+    const at = result.findIndex((b) => bookmarkKey(b) === key);
+    if (at === -1) result.push(entry);
+    else result[at] = entry;
+  };
+  for (const insertion of localChanges.insertions || []) put(insertion);
+  for (const update of localChanges.updates || []) put(update.newBookmark);
+  return result;
+}
+
 function pathStartsWith(path, folderPath) {
   if (!path || !folderPath) return false;
   if (path.length < folderPath.length) return false;
   return folderPath.every((segment, i) => path[i] === segment);
 }
 
-function getBookmarksInFolder(bookmarks, folderPath) {
-  return bookmarks.filter((bm) => pathStartsWith(bm.path, folderPath));
-}
-
-/**
- * Find which attribute differs between two bookmarks
- */
-function findDifferingAttribute(a, b) {
-  if (a.title !== b.title) return "title";
-  if ((a.url || "") !== (b.url || "")) return "url";
-  if (!arraysEqual(a.path, b.path)) return "path";
-  if (a.index !== b.index) return "index";
-  return null;
-}
-
 // ============================================
-// DIFF FUNCTION (4-of-4 exact matching)
+// DIFF FUNCTION
 // ============================================
 
 /**
  * Calculate changes needed to go from `current` to `target`
  * Uses 3-of-3 matching for identity, detects index changes as updates
  */
-function diffStates(current, target, debugLabel = "") {
+function diffStates(current, target) {
   const insertions = [];
   const deletions = [];
   const updates = [];
@@ -314,24 +292,24 @@ function diffStates(current, target, debugLabel = "") {
 }
 
 // ============================================
-// CATEGORIZE CHANGES (4-of-4 exact matching)
+// CATEGORIZE CHANGES
 // ============================================
 
 /**
  * Categorize what changed between old and current state
- * Uses 4-of-4 exact matching only
+ * Same bookmark: title, url and path match (bookmarksEqual)
  *
  * Returns: { unchanged, deleted, added }
  */
 function categorizeChanges(oldActive, currentActive, currentTombstones) {
-  const unchanged = []; // In both, exactly same (4-of-4)
-  const deleted = []; // In old, has tombstone in current (4-of-4)
+  const unchanged = []; // In both
+  const deleted = []; // In old, has tombstone in current
   const added = []; // In current, not in old
 
   const matchedOld = new Set();
   const matchedCurrent = new Set();
 
-  // Find exact matches between old and current (4-of-4)
+  // Find matches between old and current
   for (let i = 0; i < oldActive.length; i++) {
     const old = oldActive[i];
 
@@ -501,18 +479,6 @@ function mergeStates(oldState, localState, remoteState) {
     }
   }
 
-  /**
-   * The location a baseline entry ended up at: its own path when both sides
-   * still have it there, otherwise the path of the side that moved it.
-   */
-  function resolvePlacement(old) {
-    const localMoved = localMovedHereOf.get(old);
-    const remoteMoved = remoteMovedHereOf.get(old);
-    if (localMoved && !remoteMoved) return localMoved;
-    if (remoteMoved && !localMoved) return remoteMoved;
-    return null;
-  }
-
   // Process old bookmarks
   for (const old of oldActive) {
     // Find what local did to this bookmark
@@ -535,23 +501,6 @@ function mergeStates(oldState, localState, remoteState) {
     if (localUnchanged && remoteUnchanged) {
       const localCurrent = localUnchanged.current;
       const remoteCurrent = remoteUnchanged.current;
-      const placement = resolvePlacement(old);
-
-      // One side moved the bookmark out of this folder while the other side only
-      // saw its own indices shift. That move is the intentional change, so the
-      // destination wins over the sibling shifts on the untouched side.
-      if (placement) {
-        const winner =
-          localMovedHereOf.get(old) && !remoteMovedHereOf.get(old)
-            ? localCurrent.index
-            : remoteCurrent.index;
-        if (!relocatePlaced(old, { ...placement, index: winner })) {
-          newState.push({ ...placement, index: winner });
-          addedKeys.add(bookmarkKey(placement));
-        }
-        continue;
-      }
-
       const baselineIndex = old.index;
       const localIndex = localCurrent.index;
       const remoteIndex = remoteCurrent.index;
@@ -676,20 +625,6 @@ function mergeStates(oldState, localState, remoteState) {
     addedKeys.add(bookmarkKey(old));
   }
 
-  /**
-   * Replace a baseline entry already placed in newState with the copy a side has
-   * at the bookmark's current location. Keeps the merge order of newState and
-   * lets the following diff report a move instead of delete plus insert.
-   */
-  function relocatePlaced(old, moved) {
-    const at = newState.findIndex((b) => bookmarksEqual(b, old));
-    if (at === -1) return false;
-    newState[at] = moved;
-    addedKeys.delete(bookmarkKey(old));
-    addedKeys.add(bookmarkKey(moved));
-    return true;
-  }
-
   // Process local additions
   for (const localAdd of localChanges.added) {
     const key = bookmarkKey(localAdd);
@@ -704,24 +639,8 @@ function mergeStates(oldState, localState, remoteState) {
       addedKeys.delete(bookmarkKey(superseded));
     }
 
-    // Check if remote has exact same
-    const remoteExact = findExact(localAdd, remoteActive);
-    if (remoteExact) {
-      newState.push(localAdd);
-      addedKeys.add(key);
-      continue;
-    }
-
-    // Check if remote deleted this (exact tombstone match)
-    const remoteTomb = findExact(localAdd, remoteTombstones);
-    if (remoteTomb) {
-      // Local added, remote has tombstone - local wins (recreated)
-      newState.push(localAdd);
-      addedKeys.add(key);
-      continue;
-    }
-
-    // Normal local add
+    // Kept, also when remote added the same (one entry) or has a tombstone
+    // for it: added again here after the deletion, so it wins
     newState.push(localAdd);
     addedKeys.add(key);
   }
@@ -734,16 +653,8 @@ function mergeStates(oldState, localState, remoteState) {
     // Already placed by the baseline or by a local addition of the same bookmark
     if (findExact(remoteAdd, keptFromBaseline)) continue;
 
-    // Check if local deleted this (exact tombstone match)
-    const localTomb = findExact(remoteAdd, localTombstones);
-    if (localTomb) {
-      // Remote added, local has tombstone - remote wins (recreated)
-      newState.push(remoteAdd);
-      addedKeys.add(key);
-      continue;
-    }
-
-    // Normal remote add
+    // Kept, also when there is a tombstone for it here: added again on the
+    // other side after the deletion, so it wins
     newState.push(remoteAdd);
     addedKeys.add(key);
   }
@@ -823,18 +734,10 @@ function calcSyncChanges(
   newState = protectFoldersWithContent(newState);
 
   // Step 3: Diff currentLocalState vs newState -> localChanges
-  const localChanges = diffStates(
-    currentLocalState || [],
-    newState,
-    "LOCAL->newState",
-  );
+  const localChanges = diffStates(currentLocalState || [], newState);
 
   // Step 4: Diff currentRemoteState vs newState -> remoteChanges
-  const remoteChanges = diffStates(
-    currentRemoteState || [],
-    newState,
-    "REMOTE->newState",
-  );
+  const remoteChanges = diffStates(currentRemoteState || [], newState);
 
   return {
     localChanges,
@@ -847,40 +750,6 @@ function calcSyncChanges(
 // EXPORTS
 // ============================================
 
-if (typeof module !== "undefined" && module.exports) {
-  module.exports = {
-    calcSyncChanges,
-    diffStates,
-    mergeStates,
-    categorizeChanges,
-    protectFoldersWithContent,
-    folderHasContent,
-    arraysEqual,
-    bookmarkKey,
-    match3of4,
-    bookmarksEqual,
-    bookmarksEqualExact,
-    findExact,
-    find3of4,
-    isTombstone,
-    isFolder,
-    getActive,
-    getTombstones,
-    createTombstone,
-    calcMove,
-    pathStartsWith,
-    ROOT_FOLDER_NAMES,
-    syncTitle,
-    rootFolderId,
-    canonicalizeRootNames,
-    rootFolderIndex,
-    isSyncableEntry,
-    normalizeStoredState,
-    getBookmarksInFolder,
-    findDifferingAttribute,
-  };
-}
-
 // For eval-based loading in tests
 ({
   calcSyncChanges,
@@ -891,17 +760,13 @@ if (typeof module !== "undefined" && module.exports) {
   folderHasContent,
   arraysEqual,
   bookmarkKey,
-  match3of4,
   bookmarksEqual,
-  bookmarksEqualExact,
   findExact,
-  find3of4,
   isTombstone,
   isFolder,
   getActive,
   getTombstones,
   createTombstone,
-  calcMove,
   pathStartsWith,
   ROOT_FOLDER_NAMES,
   syncTitle,
@@ -910,6 +775,5 @@ if (typeof module !== "undefined" && module.exports) {
   rootFolderIndex,
   isSyncableEntry,
   normalizeStoredState,
-  getBookmarksInFolder,
-  findDifferingAttribute,
+  baselineAfterApply,
 });

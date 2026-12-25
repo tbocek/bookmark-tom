@@ -39,7 +39,6 @@ function describeTimeout(error) {
 function createWebDAVHeaders(username, password, isWrite = false) {
   const headers = new Headers();
   headers.set("Authorization", basicAuthorization(username, password));
-  headers.set("X-Extension-Request", "bookmark");
   if (isWrite) {
     headers.set("Content-Type", "application/json");
   }
@@ -123,6 +122,29 @@ async function updateWebDAV(url, username, password, bookmarks) {
 }
 
 /**
+ * Does the folder of the file at `url` exist? Worth asking when the file is
+ * missing: the first sync creates the file, but not the folder.
+ * @returns {Promise<boolean|null>} null if the server does not tell (it does
+ *   not allow PROPFIND, or answers something else)
+ */
+async function webdavFolderExists(url, username, password) {
+  const headers = createWebDAVHeaders(username, password);
+  headers.set("Depth", "0");
+  let response;
+  try {
+    response = await fetch(
+      new URL(".", url).href,
+      withTimeout({ method: "PROPFIND", headers, credentials: "omit" }),
+    );
+  } catch (error) {
+    throw describeTimeout(error);
+  }
+  if (response.status === 207 || response.ok) return true;
+  if (response.status === 404) return false;
+  return null;
+}
+
+/**
  * The error for "another machine wrote to WebDAV since it was read". Callers
  * check `error.remoteChanged` to tell it from network or server errors.
  */
@@ -195,23 +217,6 @@ async function loadConfig() {
 // EXPORTS
 // ============================================
 
-if (typeof module !== "undefined" && module.exports) {
-  module.exports = {
-    WEBDAV_TIMEOUT_MS,
-    basicAuthorization,
-    withTimeout,
-    describeTimeout,
-    createWebDAVHeaders,
-    addCacheBuster,
-    fetchWebDAV,
-    updateWebDAV,
-    createRemoteChangedError,
-    isRemoteUnchanged,
-    updateWebDAVIfUnchanged,
-    loadConfig,
-  };
-}
-
 // For eval-based loading in tests
 ({
   WEBDAV_TIMEOUT_MS,
@@ -221,6 +226,7 @@ if (typeof module !== "undefined" && module.exports) {
   createWebDAVHeaders,
   addCacheBuster,
   fetchWebDAV,
+  webdavFolderExists,
   updateWebDAV,
   createRemoteChangedError,
   isRemoteUnchanged,

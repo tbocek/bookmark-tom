@@ -9,6 +9,7 @@ const {
   createWebDAVHeaders,
   addCacheBuster,
   fetchWebDAV,
+  webdavFolderExists,
   updateWebDAV,
   updateWebDAVIfUnchanged,
   loadConfig,
@@ -36,9 +37,9 @@ describe("WebDAV Module", () => {
       expect(headers.get("authorization")).to.equal(expected);
     });
 
-    it("sets X-Extension-Request header", () => {
+    it("sends no marker header (no request listener looks for one)", () => {
       const headers = createWebDAVHeaders("user", "pass");
-      expect(headers.get("x-extension-request")).to.equal("bookmark");
+      expect(headers.get("x-extension-request")).to.not.be.ok;
     });
 
     it("does not set Content-Type for read requests", () => {
@@ -195,6 +196,31 @@ describe("WebDAV Module", () => {
       });
       await fetchWebDAV("http://example.com/bm.json", "user", "pass");
       expect(global.fetch.firstCall.args[1].credentials).to.equal("omit");
+    });
+  });
+
+  // ============================================
+  // webdavFolderExists
+  // ============================================
+
+  describe("webdavFolderExists()", () => {
+    it("asks the server about the folder of the file", async () => {
+      global.fetch.resolves({ ok: false, status: 207 });
+
+      expect(await webdavFolderExists("https://dav.example.com/files/u/bm/bm.json", "user", "pass")).to.be.true;
+      const [url, options] = global.fetch.firstCall.args;
+      expect(url).to.equal("https://dav.example.com/files/u/bm/");
+      expect(options.method).to.equal("PROPFIND");
+      expect(options.headers.get("Depth")).to.equal("0");
+      expect(options.credentials).to.equal("omit");
+    });
+
+    it("tells a missing folder from a server that does not say", async () => {
+      global.fetch.resolves({ ok: false, status: 404 });
+      expect(await webdavFolderExists("https://dav.example.com/bm/bm.json", "u", "p")).to.be.false;
+
+      global.fetch.resolves({ ok: false, status: 405 });
+      expect(await webdavFolderExists("https://dav.example.com/bm/bm.json", "u", "p")).to.be.null;
     });
   });
 

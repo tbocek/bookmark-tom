@@ -7,8 +7,6 @@ const {
   getLocalTombstones,
   saveLocalTombstones,
   addLocalTombstones,
-  addLocalTombstoneDirectly,
-  removeLocalTombstonesForPath,
   getLastSyncedState,
   saveLastSyncedState,
   saveDebugLog,
@@ -82,93 +80,6 @@ describe("Storage Module", () => {
     });
   });
 
-  describe("addLocalTombstoneDirectly()", () => {
-    it("adds tombstone when not duplicate", async () => {
-      browser.storage.local.get.resolves({ tombstones: [] });
-      const mockMatch = () => false;
-
-      await addLocalTombstoneDirectly(
-        {
-          title: "X",
-          url: "http://x.com",
-          path: ["Toolbar"],
-          deleted: true,
-          deletedAt: 123,
-        },
-        mockMatch,
-      );
-
-      const saved = browser.storage.local.set.firstCall.args[0].tombstones;
-      expect(saved).to.have.lengthOf(1);
-    });
-
-    it("skips existing tombstone", async () => {
-      browser.storage.local.get.resolves({
-        tombstones: [{ title: "X", deleted: true }],
-      });
-      const mockMatch = () => true;
-
-      await addLocalTombstoneDirectly({ title: "X", deleted: true }, mockMatch);
-
-      expect(browser.storage.local.set.called).to.be.false;
-    });
-  });
-
-  // ============================================
-  // removeLocalTombstonesForPath
-  // ============================================
-
-  describe("removeLocalTombstonesForPath()", () => {
-    const arrEqual = (a, b) => {
-      if (!a && !b) return true;
-      if (!a || !b) return false;
-      if (a.length !== b.length) return false;
-      return a.every((v, i) => v === b[i]);
-    };
-
-    it("removes tombstones with exact path match", async () => {
-      browser.storage.local.get.resolves({
-        tombstones: [
-          { title: "X", path: ["Toolbar", "F"], deleted: true },
-          { title: "Y", path: ["Toolbar"], deleted: true },
-        ],
-      });
-
-      await removeLocalTombstonesForPath(["Toolbar", "F"], arrEqual);
-
-      const saved = browser.storage.local.set.firstCall.args[0].tombstones;
-      expect(saved).to.have.lengthOf(1);
-      expect(saved[0].title).to.equal("Y");
-    });
-
-    it("removes tombstones inside the path (children)", async () => {
-      browser.storage.local.get.resolves({
-        tombstones: [
-          { title: "X", path: ["Toolbar", "F", "Sub"], deleted: true },
-          { title: "Y", path: ["Toolbar", "F"], deleted: true },
-          { title: "Z", path: ["Other"], deleted: true },
-        ],
-      });
-
-      await removeLocalTombstonesForPath(["Toolbar", "F"], arrEqual);
-
-      const saved = browser.storage.local.set.firstCall.args[0].tombstones;
-      expect(saved).to.have.lengthOf(1);
-      expect(saved[0].title).to.equal("Z");
-    });
-
-    it("does nothing when no tombstones match", async () => {
-      browser.storage.local.get.resolves({
-        tombstones: [{ title: "X", path: ["Other"], deleted: true }],
-      });
-
-      await removeLocalTombstonesForPath(["Toolbar", "F"], arrEqual);
-
-      // No save because nothing changed
-      expect(browser.storage.local.set.called).to.be.false;
-    });
-  });
-
   // ============================================
   // Last Synced State
   // ============================================
@@ -189,14 +100,13 @@ describe("Storage Module", () => {
   });
 
   describe("saveLastSyncedState()", () => {
-    it("saves state with timestamp", async () => {
-      const before = Date.now();
+    it("saves the state", async () => {
       await saveLastSyncedState([{ title: "X" }]);
 
       expect(browser.storage.local.set.calledOnce).to.be.true;
-      const args = browser.storage.local.set.firstCall.args[0];
-      expect(args.lastSyncedState).to.deep.equal([{ title: "X" }]);
-      expect(args.lastSyncTimestamp).to.be.at.least(before);
+      expect(browser.storage.local.set.firstCall.args[0]).to.deep.equal({
+        lastSyncedState: [{ title: "X" }],
+      });
     });
   });
 

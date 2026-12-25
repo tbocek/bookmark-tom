@@ -1,6 +1,7 @@
 import { expect } from "chai";
 import sinon from "sinon";
 import { loadModule } from "../setup.js";
+import { fakeBookmarks, separator } from "../fake-bookmarks.js";
 
 // Load sync.js first to provide arraysEqual as a global
 const syncMod = loadModule("src/sync.js");
@@ -9,6 +10,7 @@ global.ROOT_FOLDER_NAMES = syncMod.ROOT_FOLDER_NAMES;
 global.syncTitle = syncMod.syncTitle;
 global.rootFolderId = syncMod.rootFolderId;
 global.rootFolderIndex = syncMod.rootFolderIndex;
+global.pathStartsWith = syncMod.pathStartsWith;
 
 const mod = loadModule("src/bookmarks.js");
 const {
@@ -25,7 +27,7 @@ const {
   updateIdMap,
   pairMoves,
   modifyLocalBookmarks,
-  applyLocalUpdates,
+  arrangeFolders,
 } = mod;
 
 describe("Bookmarks Module", () => {
@@ -47,6 +49,19 @@ describe("Bookmarks Module", () => {
     browser.bookmarks.removeTree.resolves();
     browser.bookmarks.update.resolves();
     browser.bookmarks.move.resolves();
+    // The children of a folder in whatever tree the test serves
+    browser.bookmarks.getChildren.callsFake(async (id) => {
+      const find = (nodes) => {
+        for (const n of nodes || []) {
+          if (n.id === id) return n;
+          const inside = find(n.children);
+          if (inside) return inside;
+        }
+        return null;
+      };
+      const folder = find(await browser.bookmarks.getTree());
+      return ((folder && folder.children) || []).map((c) => ({ ...c, parentId: id }));
+    });
   });
 
   afterEach(() => {
@@ -133,6 +148,59 @@ describe("Bookmarks Module", () => {
       const x = result.find((b) => b.title === "X");
       expect(x.path).to.deep.equal([]); // root empty title = path stays empty
     });
+
+    it("leaves out separators, folders without a name and second copies, and counts positions without them", async () => {
+      const separator = (index) => ({ title: "", url: "data:", type: "separator", index });
+      const tree = [
+        {
+          title: "Bookmarks Toolbar",
+          index: 0,
+          children: [
+            separator(0),
+            { title: "A", url: "http://a.com", index: 1 },
+            { title: "", index: 2, children: [{ title: "Hidden", url: "http://h.com", index: 0 }] },
+            separator(3),
+            { title: "A", url: "http://a.com", index: 4 },
+            { title: "B", url: "http://b.com", index: 5 },
+          ],
+        },
+      ];
+
+      const result = await retrieveLocalBookmarks(tree);
+
+      expect(result.slice(1).map((b) => [b.title, b.index])).to.deep.equal([
+        ["A", 0],
+        ["B", 1],
+      ]);
+    });
+
+    it("reads what is inside a second folder of the same name as if it were in the first", async () => {
+      const tree = [
+        {
+          title: "Bookmarks Toolbar",
+          index: 0,
+          children: [
+            { title: "F", index: 0, children: [{ title: "A", url: "http://a.com", index: 0 }] },
+            {
+              title: "F",
+              index: 1,
+              children: [
+                { title: "A", url: "http://a.com", index: 0 },
+                { title: "B", url: "http://b.com", index: 1 },
+              ],
+            },
+          ],
+        },
+      ];
+
+      const result = await retrieveLocalBookmarks(tree);
+
+      expect(result.slice(1).map((b) => `${b.path.join("/")}/${b.title}@${b.index}`)).to.deep.equal([
+        "Bookmarks Toolbar/F@0",
+        "Bookmarks Toolbar/F/A@0",
+        "Bookmarks Toolbar/F/B@1",
+      ]);
+    });
   });
 
   // ============================================
@@ -157,7 +225,7 @@ describe("Bookmarks Module", () => {
         .withArgs("root")
         .resolves([{ id: "root", title: "" }]);
 
-      const id = await locateBookmarkId("http://x.com", "X", null, ["Toolbar"]);
+      const id = await locateBookmarkId("http://x.com", "X", ["Toolbar"]);
       expect(id).to.equal("bm1");
     });
 
@@ -178,7 +246,7 @@ describe("Bookmarks Module", () => {
         .withArgs("root")
         .resolves([{ id: "root", title: "" }]);
 
-      const id = await locateBookmarkId("http://x.com", "X", null, ["Toolbar"]);
+      const id = await locateBookmarkId("http://x.com", "X", ["Toolbar"]);
       expect(id).to.be.null;
     });
 
@@ -206,24 +274,30 @@ describe("Bookmarks Module", () => {
         .withArgs("root")
         .resolves([{ id: "root", title: "" }]);
 
-      const id = await locateBookmarkId("http://x.com", "X", null, ["Toolbar"]);
+      const id = await locateBookmarkId("http://x.com", "X", ["Toolbar"]);
       expect(id).to.equal("bm1");
     });
 
     it("returns null when no results found", async () => {
       browser.bookmarks.search.resolves([]);
 
-      const id = await locateBookmarkId("http://x.com", "X", null, ["Toolbar"]);
+      const id = await locateBookmarkId("http://x.com", "X", ["Toolbar"]);
       expect(id).to.be.null;
     });
 
-    it("throws when no url and no title provided", async () => {
-      try {
-        await locateBookmarkId(null, null, null, ["Toolbar"]);
-        expect.fail("Should have thrown");
-      } catch (e) {
-        expect(e.message).to.include("No bookmark found");
-      }
+    it("finds nothing without a url (only bookmarks are looked up)", async () => {
+      expect(await locateBookmarkId(null, "Folder", ["Toolbar"])).to.be.null;
+      expect(browser.bookmarks.search.called).to.be.false;
+    });
+
+    it("finds every copy at the path", async () => {
+      const copy = (id, parentId) => ({ id, title: "X", url: "http://x.com", parentId });
+      browser.bookmarks.search.resolves([copy("a", "toolbar"), copy("b", "other"), copy("c", "toolbar")]);
+      browser.bookmarks.get.withArgs("toolbar").resolves([{ id: "toolbar", title: "Toolbar", parentId: "root" }]);
+      browser.bookmarks.get.withArgs("other").resolves([{ id: "other", title: "Other", parentId: "root" }]);
+      browser.bookmarks.get.withArgs("root").resolves([{ id: "root", title: "" }]);
+
+      expect(await mod.locateBookmarkIds("http://x.com", "X", ["Toolbar"])).to.deep.equal(["a", "c"]);
     });
   });
 
@@ -302,6 +376,7 @@ describe("Bookmarks Module", () => {
 
     it("a batch of insertions reads the bookmarks once and creates each folder once", async () => {
       browser.bookmarks.search.resolves([]);
+      browser.bookmarks.getChildren.resolves([]);
       const insertions = [];
       for (let i = 0; i < 10; i++) {
         const folder = i % 2 ? "Odd" : "Even";
@@ -387,11 +462,8 @@ describe("Bookmarks Module", () => {
         return [{ id, title: "" }];
       });
 
-      browser.bookmarks.remove.callsFake(async () => {
-        deleteOrder.push("bookmark");
-      });
-      browser.bookmarks.removeTree.callsFake(async () => {
-        deleteOrder.push("folder");
+      browser.bookmarks.remove.callsFake(async (id) => {
+        deleteOrder.push(id === "f1" ? "folder" : "bookmark");
       });
 
       const deletions = [
@@ -425,7 +497,7 @@ describe("Bookmarks Module", () => {
       await modifyLocalBookmarks(deletions, insertions, []);
 
       // Folder F should NOT be deleted (has new insert inside it)
-      expect(browser.bookmarks.removeTree.called).to.be.false;
+      expect(browser.bookmarks.remove.called).to.be.false;
     });
 
     it("inserts bookmarks at correct parent", async () => {
@@ -501,180 +573,241 @@ describe("Bookmarks Module", () => {
 
       await modifyLocalBookmarks([], insertions, []);
 
-      // Should insert in ascending index order: A (index 0), B (index 1), C (index 2)
+      // Ascending index order: A, B, C, each after the ones before it (the
+      // folder holds nothing else, so each goes at the end)
       const calls = browser.bookmarks.create.getCalls();
-      expect(calls).to.have.lengthOf(3);
-      expect(calls[0].args[0].title).to.equal("A");
-      expect(calls[0].args[0].index).to.equal(0);
-      expect(calls[1].args[0].title).to.equal("B");
-      expect(calls[1].args[0].index).to.equal(1);
-      expect(calls[2].args[0].title).to.equal("C");
-      expect(calls[2].args[0].index).to.equal(2);
+      expect(calls.map((c) => c.args[0].title)).to.deep.equal(["A", "B", "C"]);
+      expect(calls.every((c) => !("index" in c.args[0]))).to.be.true;
     });
   });
 
   // ============================================
-  // applyLocalUpdates
+  // arrangeFolders (on a tree that moves like Firefox)
   // ============================================
 
-  describe("applyLocalUpdates()", () => {
-    it("applies title change", async () => {
-      browser.bookmarks.search.resolves([
-        {
-          id: "bm1",
-          title: "Old",
-          url: "http://x.com",
-          index: 0,
-          parentId: "toolbar",
-        },
-      ]);
-      browser.bookmarks.get.callsFake(async (id) => {
-        if (id === "toolbar")
-          return [{ id: "toolbar", title: "Toolbar", parentId: "root" }];
-        if (id === "root") return [{ id: "root", title: "" }];
-        return [{ id, title: "" }];
-      });
+  describe("arrangeFolders()", () => {
+    const TB = "Bookmarks Toolbar";
+    const site = (title, index, path = [TB]) => ({ title, url: `https://${title}.ex/`, path, index });
+    const sites = (...titles) => titles.map((title) => ({ title, url: `https://${title}.ex/` }));
+    const target = (...titles) => titles.map((title, index) => site(title, index));
+    const synced = (fake, ...path) => fake.titles(...path).filter((t) => t !== "—");
+    // A small seeded random generator, so failures can be replayed
+    const random = (seed) => () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
 
-      await applyLocalUpdates([
-        {
-          oldBookmark: {
-            title: "Old",
-            url: "http://x.com",
-            index: 0,
-            path: ["Toolbar"],
-          },
-          newBookmark: {
-            title: "New",
-            url: "http://x.com",
-            index: 0,
-            path: ["Toolbar"],
-          },
-          changedAttribute: "title",
-        },
-      ]);
+    it("puts a folder into the merged order, also where single moves shift the others", async () => {
+      const fake = fakeBookmarks({ toolbar_____: sites("A", "B", "C", "D") }).install(browser.bookmarks);
 
-      expect(browser.bookmarks.update.calledOnce).to.be.true;
-      expect(browser.bookmarks.update.firstCall.args[1].title).to.equal("New");
+      const failures = await arrangeFolders(target("C", "B", "D", "A"), createFolderIndex());
+
+      expect(failures).to.be.empty;
+      expect(fake.titles(TB)).to.deep.equal(["C", "B", "D", "A"]);
     });
 
-    it("applies index change via move", async () => {
-      browser.bookmarks.search.resolves([
-        {
-          id: "bm1",
-          title: "X",
-          url: "http://x.com",
-          index: 0,
-          parentId: "toolbar",
-        },
-      ]);
-      browser.bookmarks.get.callsFake(async (id) => {
-        if (id === "toolbar")
-          return [{ id: "toolbar", title: "Toolbar", parentId: "root" }];
-        if (id === "root") return [{ id: "root", title: "" }];
-        return [{ id, title: "" }];
-      });
+    it("sorted by name on one machine is sorted here too", async () => {
+      const fake = fakeBookmarks({ toolbar_____: sites("dog", "bee", "ant", "cat") }).install(browser.bookmarks);
 
-      await applyLocalUpdates([
-        {
-          oldBookmark: {
-            title: "X",
-            url: "http://x.com",
-            index: 0,
-            path: ["Toolbar"],
-          },
-          newBookmark: {
-            title: "X",
-            url: "http://x.com",
-            index: 5,
-            path: ["Toolbar"],
-          },
-          changedAttribute: "index",
-        },
-      ]);
+      await arrangeFolders(target("ant", "bee", "cat", "dog"), createFolderIndex());
 
-      expect(browser.bookmarks.move.calledOnce).to.be.true;
-      expect(browser.bookmarks.move.firstCall.args[1].index).to.equal(5);
+      expect(fake.titles(TB)).to.deep.equal(["ant", "bee", "cat", "dog"]);
     });
 
-    it("applies path change via move to new parent", async () => {
-      browser.bookmarks.search.resolves([
-        {
-          id: "bm1",
-          title: "X",
-          url: "http://x.com",
-          index: 0,
-          parentId: "toolbar",
-        },
-      ]);
-      browser.bookmarks.get.callsFake(async (id) => {
-        if (id === "toolbar")
-          return [{ id: "toolbar", title: "Toolbar", parentId: "root" }];
-        if (id === "root") return [{ id: "root", title: "" }];
-        return [{ id, title: "" }];
-      });
-      browser.bookmarks.getTree.resolves([
-        {
-          id: "root",
-          title: "",
-          children: [
-            {
-              id: "toolbar",
-              title: "Toolbar",
-              children: [{ id: "folder2", title: "F2", children: [] }],
-            },
-          ],
-        },
-      ]);
+    it("gets every order of six bookmarks right", async () => {
+      const next = random(42);
+      for (let run = 0; run < 60; run++) {
+        const titles = ["a", "b", "c", "d", "e", "f"];
+        const wanted = [...titles].sort(() => next() - 0.5);
+        const fake = fakeBookmarks({ toolbar_____: sites(...titles) }).install(browser.bookmarks);
 
-      await applyLocalUpdates([
-        {
-          oldBookmark: {
-            title: "X",
-            url: "http://x.com",
-            index: 0,
-            path: ["Toolbar"],
-          },
-          newBookmark: {
-            title: "X",
-            url: "http://x.com",
-            index: 0,
-            path: ["Toolbar", "F2"],
-          },
-          changedAttribute: "path",
-        },
-      ]);
+        await arrangeFolders(target(...wanted), createFolderIndex());
 
-      expect(browser.bookmarks.move.calledOnce).to.be.true;
-      expect(browser.bookmarks.move.firstCall.args[1].parentId).to.equal(
-        "folder2",
+        expect(fake.titles(TB), `run ${run}`).to.deep.equal(wanted);
+      }
+    });
+
+    it("leaves separators where they are and counts positions without them", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: [separator(), ...sites("A", "B"), separator(), ...sites("C")],
+      }).install(browser.bookmarks);
+
+      await arrangeFolders(target("C", "A", "B"), createFolderIndex());
+
+      expect(synced(fake, TB)).to.deep.equal(["C", "A", "B"]);
+      expect(fake.titles(TB).filter((t) => t === "—")).to.have.lengthOf(2);
+    });
+
+    it("does not touch a folder that is in order, or the root folders", async () => {
+      fakeBookmarks({ toolbar_____: sites("A", "B") }).install(browser.bookmarks);
+      browser.bookmarks.move.resetHistory();
+      browser.bookmarks.getChildren.resetHistory();
+
+      await arrangeFolders(
+        [{ title: "Other Bookmarks", path: [], index: 0 }, ...target("A", "B")],
+        createFolderIndex(),
       );
+
+      expect(browser.bookmarks.move.called).to.be.false;
+      expect(browser.bookmarks.getChildren.called, "not even read one by one").to.be.false;
     });
 
-    it("warns and continues when bookmark not found", async () => {
-      browser.bookmarks.search.resolves([]);
+    it("skips what is missing here and puts what only this browser has after the rest", async () => {
+      const fake = fakeBookmarks({ toolbar_____: sites("X", "B", "A") }).install(browser.bookmarks);
 
-      // Should not throw
-      await applyLocalUpdates([
-        {
-          oldBookmark: {
-            title: "Missing",
-            url: "http://missing.com",
-            index: 0,
-            path: ["Toolbar"],
-          },
-          newBookmark: {
-            title: "New",
-            url: "http://missing.com",
-            index: 0,
-            path: ["Toolbar"],
-          },
-          changedAttribute: "title",
-        },
-      ]);
+      await arrangeFolders(target("A", "Missing", "B"), createFolderIndex());
 
-      expect(browser.bookmarks.update.called).to.be.false;
+      expect(fake.titles(TB)).to.deep.equal(["A", "B", "X"]);
+    });
+
+    it("reports a refused move and still places the others", async () => {
+      const fake = fakeBookmarks({ toolbar_____: sites("A", "B", "C") })
+        .install(browser.bookmarks)
+        .refuse("move", (id) => id === fake.idAt(TB, "B"));
+
+      const failures = await arrangeFolders(target("C", "B", "A"), createFolderIndex());
+
+      expect(failures).to.have.lengthOf(1);
+      expect(failures[0]).to.include({ action: "reorder", title: "B", error: "refused" });
+      expect(fake.titles(TB)[0]).to.equal("C");
     });
   });
+
+  describe("modifyLocalBookmarks() and arrangeFolders() together", () => {
+    const TB = "Bookmarks Toolbar";
+    const site = (title, index, path = [TB]) => ({ title, url: `https://${title}.ex/`, path, index });
+    const folder = (title, index, path = [TB]) => ({ title, path, index });
+    const apply = async (deletions, insertions, merged) => {
+      const folders = createFolderIndex();
+      const failures = await modifyLocalBookmarks(deletions, insertions, [], folders);
+      return [...failures, ...(await arrangeFolders(merged, folders))];
+    };
+
+    it("a renamed folder stays at its place, with its contents in order", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: [
+          { title: "a", url: "https://a.ex/" },
+          { title: "F", children: [{ title: "x", url: "https://x.ex/" }, { title: "y", url: "https://y.ex/" }] },
+          { title: "b", url: "https://b.ex/" },
+        ],
+      }).install(browser.bookmarks);
+      const G = [TB, "G"];
+
+      const failures = await apply(
+        [folder("F", 1), site("x", 0, [TB, "F"]), site("y", 1, [TB, "F"])],
+        [folder("G", 1), site("x", 0, G), site("y", 1, G)],
+        [site("a", 0), folder("G", 1), site("x", 0, G), site("y", 1, G), site("b", 2)],
+      );
+
+      expect(failures).to.be.empty;
+      expect(fake.titles(TB)).to.deep.equal(["a", "G", "b"]);
+      expect(fake.titles(TB, "G")).to.deep.equal(["x", "y"]);
+    });
+
+    it("a new folder with contents lands at its place", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: [{ title: "a", url: "https://a.ex/" }, { title: "b", url: "https://b.ex/" }],
+      }).install(browser.bookmarks);
+      const F = [TB, "F"];
+
+      await apply(
+        [],
+        [site("x", 0, F), folder("F", 1)],
+        [site("a", 0), folder("F", 1), site("x", 0, F), site("b", 2)],
+      );
+
+      expect(fake.titles(TB)).to.deep.equal(["a", "F", "b"]);
+    });
+
+    it("moves out, a move in and an insertion in one folder end in the merged order", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: [
+          ...["A", "B", "C", "D", "E"].map((t) => ({ title: t, url: `https://${t}.ex/` })),
+          { title: "Other", children: [{ title: "P", url: "https://P.ex/" }] },
+        ],
+      }).install(browser.bookmarks);
+      const other = [TB, "Other"];
+
+      await apply(
+        [site("A", 0), site("P", 0, other)],
+        [site("A", 0, other), site("P", 0), site("X", 2)],
+        [site("P", 0), site("B", 1), site("X", 2), site("C", 3), site("D", 4), site("E", 5), folder("Other", 6), site("A", 0, other)],
+      );
+
+      expect(fake.titles(TB)).to.deep.equal(["P", "B", "X", "C", "D", "E", "Other"]);
+      expect(fake.titles(TB, "Other")).to.deep.equal(["A"]);
+    });
+
+    it("keeps a deleted folder that still holds bookmarks the sync does not see", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: [
+          {
+            title: "Work",
+            children: [
+              { title: "w", url: "https://w.ex/" },
+              { title: "", children: [{ title: "private", url: "https://p.ex/" }] },
+            ],
+          },
+        ],
+      }).install(browser.bookmarks);
+
+      const failures = await apply([folder("Work", 0), site("w", 0, [TB, "Work"])], [], []);
+
+      expect(failures).to.be.empty;
+      expect(fake.titles(TB)).to.deep.equal(["Work"]);
+      expect(fake.titles(TB, "Work"), "w deleted, the folder without a name kept").to.deep.equal([""]);
+      expect(fake.titles(TB, "Work", "")).to.deep.equal(["private"]);
+    });
+
+    it("keeps a deleted folder that something was put into meanwhile, and deletes an emptied one", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: [
+          { title: "Old", children: [{ title: "o", url: "https://o.ex/" }, separator()] },
+          { title: "Busy", children: [{ title: "z", url: "https://z.ex/" }] },
+        ],
+      }).install(browser.bookmarks);
+
+      // z is not among the deletions: it went into Busy after the sync read
+      await apply([folder("Old", 0), site("o", 0, [TB, "Old"]), folder("Busy", 1)], [], []);
+
+      expect(fake.titles(TB)).to.deep.equal(["Busy"]);
+      expect(fake.titles(TB, "Busy")).to.deep.equal(["z"]);
+    });
+
+    it("keeps a deleted folder the user drops a bookmark into while the sync removes it", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: [
+          { title: "Old", children: [{ title: "o", url: "https://o.ex/" }, separator(), { title: "", children: [] }] },
+          { title: "Z", url: "https://Z.ex/" },
+        ],
+      }).install(browser.bookmarks);
+      const old = fake.idAt(TB, "Old");
+      const sep = fake.idAt(TB, "Old", "");
+      // After the check that Old holds no bookmarks: the user drops Z into it
+      browser.bookmarks.remove.callsFake(async (id) => {
+        if (id === sep) await fake.api.move(fake.idAt(TB, "Z"), { parentId: old });
+        return fake.api.remove(id);
+      });
+
+      const failures = await apply([folder("Old", 0), site("o", 0, [TB, "Old"])], [], [site("Z", 0)]);
+
+      expect(fake.titles(TB)).to.deep.equal(["Old"]);
+      expect(fake.titles(TB, "Old"), "separator and empty folder gone, Z kept").to.deep.equal(["Z"]);
+      expect(failures.map((f) => [f.action, f.title])).to.deep.equal([["delete", "Old"]]);
+    });
+
+    it("deleting a bookmark removes all its copies in the folder", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: [
+          { title: "X", url: "https://X.ex/" },
+          { title: "a", url: "https://a.ex/" },
+          { title: "X", url: "https://X.ex/" },
+        ],
+      }).install(browser.bookmarks);
+
+      await apply([site("X", 0)], [], [site("a", 0)]);
+
+      expect(fake.titles(TB)).to.deep.equal(["a"]);
+    });
+  });
+
   // ============================================
   // Moves: delete + insert of the same bookmark
   // ============================================
@@ -712,49 +845,61 @@ describe("Bookmarks Module", () => {
   });
 
   describe("modifyLocalBookmarks() moves", () => {
-    // root > Toolbar > [ Inbox > [X], Dev > [] ]
+    // root > Toolbar > [ Inbox > [X], Dev > [D] ]
     const nodes = {
       root: { id: "root", title: "" },
       toolbar: { id: "toolbar", title: "Toolbar", parentId: "root" },
       inbox: { id: "inbox", title: "Inbox", parentId: "toolbar", index: 0 },
       dev: { id: "dev", title: "Dev", parentId: "toolbar", index: 1 },
+      d: { id: "d", title: "D", url: "http://d.com", parentId: "dev", index: 0 },
       x: { id: "x", title: "X", url: "http://x.com", parentId: "inbox", index: 0 },
     };
     const x = (folder, index = 0) => ({ title: "X", url: "http://x.com", path: ["Toolbar", folder], index });
     let calls;
+    // The bookmarks as the changes so far left them
+    let live;
+    const childrenOf = (parentId) =>
+      Object.values(live)
+        .filter((n) => n.parentId === parentId)
+        .sort((a, b) => a.index - b.index);
+    const place = (node, parentId, index) => {
+      for (const sibling of childrenOf(node.parentId)) {
+        if (sibling.index > node.index) sibling.index--;
+      }
+      const siblings = childrenOf(parentId).filter((n) => n !== node);
+      const at = index === undefined ? siblings.length : index;
+      for (const sibling of siblings) {
+        if (sibling.index >= at) sibling.index++;
+      }
+      node.parentId = parentId;
+      node.index = at;
+    };
 
     beforeEach(() => {
       calls = [];
-      browser.bookmarks.get.callsFake(async (id) => [nodes[id]]);
+      live = JSON.parse(JSON.stringify(nodes));
+      browser.bookmarks.get.callsFake(async (id) => [live[id]]);
       browser.bookmarks.search.callsFake(async (q) => {
         if (q.url || q.query) {
           const url = q.url || q.query;
-          return Object.values(nodes).filter((n) => n.url === url);
+          return Object.values(live).filter((n) => n.url === url);
         }
-        return Object.values(nodes).filter((n) => !n.url && n.title === q.title);
+        return Object.values(live).filter((n) => !n.url && n.title === q.title);
       });
-      browser.bookmarks.getTree.resolves([
-        {
-          id: "root",
-          title: "",
-          children: [
-            {
-              id: "toolbar",
-              title: "Toolbar",
-              children: [
-                { id: "inbox", title: "Inbox", children: [{ ...nodes.x }] },
-                { id: "dev", title: "Dev", children: [] },
-              ],
-            },
-          ],
-        },
-      ]);
-      browser.bookmarks.move.callsFake(async (id, dest) => calls.push(["move", id, dest]));
+      const tree = (node) => ({ ...node, children: node.url ? undefined : childrenOf(node.id).map(tree) });
+      browser.bookmarks.getTree.callsFake(async () => [tree({ id: "root", title: "" })]);
+      browser.bookmarks.getChildren.callsFake(async (id) => childrenOf(id).map((n) => ({ ...n })));
+      browser.bookmarks.move.callsFake(async (id, dest) => {
+        calls.push(["move", id, dest]);
+        place(live[id], dest.parentId || live[id].parentId, dest.index);
+      });
       browser.bookmarks.remove.callsFake(async (id) => calls.push(["remove", id]));
-      browser.bookmarks.removeTree.callsFake(async (id) => calls.push(["removeTree", id]));
       browser.bookmarks.create.callsFake(async (props) => {
         calls.push(["create", props.title]);
-        return { id: "new" };
+        const node = { id: `new-${props.title}`, title: props.title, url: props.url };
+        live[node.id] = node;
+        place(node, props.parentId, props.index);
+        return node;
       });
     });
 
@@ -771,7 +916,7 @@ describe("Bookmarks Module", () => {
 
       const kinds = calls.map((c) => c[0]);
       expect(kinds.indexOf("move"), "moved first").to.equal(0);
-      expect(kinds).to.include("removeTree");
+      expect(calls, "folder deleted").to.deep.include(["remove", "inbox"]);
       expect(kinds, "not recreated").to.not.include("create");
       // Final placement uses the target index
       expect(calls[calls.length - 1]).to.deep.equal(["move", "x", { parentId: "dev", index: 0 }]);
@@ -796,6 +941,31 @@ describe("Bookmarks Module", () => {
         ["create", "A"],
         ["move", "x", { parentId: "dev", index: 1 }],
       ]);
+      expect(childrenOf("dev").map((n) => n.title)).to.deep.equal(["A", "X", "D"]);
+    });
+
+    it("counts positions without separators, which stay where they are", async () => {
+      // Dev: separator, D, separator. The sync sees only D.
+      live.s1 = { id: "s1", title: "", url: "data:", type: "separator", parentId: "dev", index: 0 };
+      live.d.index = 1;
+      live.s2 = { id: "s2", title: "", url: "data:", type: "separator", parentId: "dev", index: 2 };
+      const a = { title: "A", url: "http://a.com", path: ["Toolbar", "Dev"], index: 2 };
+
+      await modifyLocalBookmarks([x("Inbox")], [x("Dev", 0), a]);
+
+      const order = childrenOf("dev").map((n) => n.title || "—");
+      expect(order, "X before D, A at the end").to.deep.equal(["—", "X", "D", "—", "A"]);
+    });
+
+    it("leaves a bookmark that is at its position already, separators around it included", async () => {
+      live.s1 = { id: "s1", title: "", url: "data:", type: "separator", parentId: "inbox", index: 1 };
+      live.y = { id: "y", title: "Y", url: "http://y.com", parentId: "inbox", index: 2 };
+      const inbox = (title, index) => ({ title, url: `http://${title.toLowerCase()}.com`, path: ["Toolbar", "Inbox"], index });
+
+      const failures = await arrangeFolders([inbox("X", 0), inbox("Y", 1)], createFolderIndex());
+
+      expect(failures).to.be.empty;
+      expect(calls, "both at their sync positions already").to.be.empty;
     });
   });
 
@@ -878,30 +1048,6 @@ describe("Bookmarks Module", () => {
       expect(browser.bookmarks.create.called).to.be.false;
     });
 
-    it("applyLocalUpdates returns refused updates instead of stopping", async () => {
-      browser.bookmarks.search.callsFake(async (q) => {
-        const url = q.url || q.query;
-        return url
-          ? [{ id: url, title: url === "http://a.com" ? "A" : "B", url, parentId: "toolbar", index: 0 }]
-          : [];
-      });
-      browser.bookmarks.get.withArgs("toolbar").resolves([
-        { id: "toolbar", title: "Toolbar", parentId: "root" },
-      ]);
-      browser.bookmarks.get.withArgs("root").resolves([{ id: "root", title: "" }]);
-      browser.bookmarks.update.callsFake(async (id) => {
-        if (id === "http://a.com") throw new Error("refused");
-      });
-
-      const failures = await applyLocalUpdates([
-        { oldBookmark: site("A", 0), newBookmark: { ...site("A", 0), title: "A2" }, changedAttribute: "title" },
-        { oldBookmark: site("B", 0), newBookmark: { ...site("B", 0), title: "B2" }, changedAttribute: "title" },
-      ]);
-
-      expect(browser.bookmarks.update.calledTwice, "B still updated").to.be.true;
-      expect(failures).to.have.lengthOf(1);
-      expect(failures[0]).to.include({ action: "change", title: "A2", error: "refused" });
-    });
   });
 
   // ============================================
@@ -1011,9 +1157,7 @@ describe("Bookmarks Module", () => {
     it("finds and creates folders under the root folder with the English name", async () => {
       const folders = createFolderIndex();
       expect(await folders.find(["Bookmarks Toolbar", "Dev"])).to.equal("dev");
-      expect(await locateBookmarkId(undefined, "Bookmarks Toolbar", null, [])).to.equal(
-        "toolbar_____",
-      );
+      expect(await folders.find(["Bookmarks Toolbar"])).to.equal("toolbar_____");
 
       await folders.ensure(["Bookmarks Toolbar", "Neu"]);
       expect(browser.bookmarks.create.firstCall.args[0]).to.deep.equal({
@@ -1044,7 +1188,7 @@ describe("Bookmarks Module", () => {
         ],
       );
 
-      expect(browser.bookmarks.removeTree.called, "root not deleted").to.be.false;
+      expect(browser.bookmarks.remove.called, "root not deleted").to.be.false;
       expect(browser.bookmarks.create.called, "nothing created at the top").to.be.false;
       expect(failures).to.have.lengthOf(1);
       expect(failures[0]).to.include({ action: "add", title: "Barre personnelle" });
@@ -1110,6 +1254,9 @@ describe("Bookmarks Module", () => {
         { title: "U", url: "http://u.com", path: [], index: 0 },
         { title: "V", url: "http://v.com", path: ["Bookmarks Toolbar", ""], index: 0 },
         { title: "", url: "http://untitled.com", path: ["Bookmarks Toolbar"], index: 5 },
+        // A separator, as earlier versions wrote them
+        { title: "", url: "data:", path: ["Bookmarks Toolbar"], index: 6 },
+        { title: "", url: "data:", path: ["Bookmarks Toolbar"], index: 7, deleted: true },
       ];
 
       expect(syncMod.normalizeStoredState(stored, {})).to.deep.equal([
@@ -1125,13 +1272,11 @@ describe("Bookmarks Module", () => {
     });
 
     it("never moves a root folder, even if a stored state has it elsewhere", async () => {
+      fakeBookmarks().install(browser.bookmarks);
       browser.bookmarks.move.rejects(new Error("It's not possible to move Places root folders."));
-      const other = { title: "Other Bookmarks", path: [], index: 2 };
+      const other = { title: "Other Bookmarks", path: [], index: 3 };
 
-      const failures = await applyLocalUpdates([
-        { oldBookmark: other, newBookmark: { ...other, index: 3 }, changedAttribute: "index" },
-        { oldBookmark: other, newBookmark: { ...other, path: ["Bookmarks Menu"] }, changedAttribute: "path" },
-      ]);
+      const failures = await arrangeFolders([other, { title: "Bookmarks Menu", path: [], index: 0 }], createFolderIndex());
 
       expect(failures).to.be.empty;
       expect(browser.bookmarks.move.called).to.be.false;
@@ -1189,8 +1334,8 @@ describe("Bookmarks Module", () => {
       expect(await getBookmarkPath("sub")).to.be.null;
       expect(await getBookmarkPath("tb")).to.deep.equal(["Toolbar"]);
       // Earlier versions saw U directly in the toolbar
-      expect(await locateBookmarkId("http://u.com", "U", null, ["Toolbar"])).to.be.null;
-      expect(await locateBookmarkId("http://w.com", "W", null, ["Toolbar"])).to.equal("w");
+      expect(await locateBookmarkId("http://u.com", "U", ["Toolbar"])).to.be.null;
+      expect(await locateBookmarkId("http://w.com", "W", ["Toolbar"])).to.equal("w");
     });
   });
 
@@ -1204,13 +1349,11 @@ describe("Bookmarks Module", () => {
 
       await ownBookmarks.create({ parentId: "tb", title: "X", url: "http://x.com" });
       await ownBookmarks.move("m", { index: 2 });
-      await ownBookmarks.update("c", { title: "New" });
-      await ownBookmarks.removeTree("f");
+      await ownBookmarks.remove("f");
 
       // The url as Firefox reports it
       expect(takeOwnEvent("created", "n1", { parentId: "tb", title: "X", url: "http://x.com/" })).to.be.true;
       expect(takeOwnEvent("moved", "m", { parentId: "tb", index: 2 })).to.be.true;
-      expect(takeOwnEvent("changed", "c", { title: "New" })).to.be.true;
       expect(takeOwnEvent("removed", "f", {})).to.be.true;
       expect(takeOwnEvent("moved", "m", { parentId: "tb", index: 3 }), "a second move is the user's").to.be.false;
     });
@@ -1360,6 +1503,27 @@ describe("Bookmarks Module", () => {
       expect(map.u.path).to.deep.equal(["Toolbar"]);
       // Moving into it: lost for the sync like a removal
       expect(entriesRemovedBy(map, "moved", "b", { parentId: "untitled", oldParentId: "tb", oldIndex: 1 })).to.have.lengthOf(1);
+    });
+
+    it("separators are not synced: removing or moving one takes nothing away", () => {
+      const map = buildIdMap(tree());
+      const separator = { title: "", url: "data:", type: "separator" };
+      updateIdMap(map, "created", "s1", { ...separator, parentId: "tb", index: 3 });
+      map.s2 = { id: "s2", ...separator, index: 4, parentId: "tb", path: ["Toolbar"] };
+      const tree2 = [{ id: "root", title: "", children: [{ id: "tb", title: "Toolbar", children: [{ id: "s3", ...separator, index: 0 }] }] }];
+
+      expect(entriesRemovedBy(map, "removed", "s1", { parentId: "tb", index: 3, node: { id: "s1", ...separator } })).to.be.empty;
+      expect(entriesRemovedBy(map, "moved", "s2", { parentId: "f", index: 0, oldParentId: "tb", oldIndex: 4 })).to.be.empty;
+      expect(entriesRemovedBy(buildIdMap(tree2), "removed", "s3", { parentId: "tb", index: 0, node: { id: "s3", ...separator } })).to.be.empty;
+      // Not in the map: what the event tells
+      expect(entriesRemovedBy(map, "removed", "s9", { parentId: "tb", index: 5, node: { id: "s9", ...separator } })).to.be.empty;
+    });
+
+    it("a new position in the same folder takes nothing away", () => {
+      const map = buildIdMap(tree());
+
+      expect(entriesRemovedBy(map, "moved", "f", { parentId: "tb", index: 1, oldParentId: "tb", oldIndex: 0 })).to.be.empty;
+      expect(entriesRemovedBy(map, "moved", "b", { parentId: "tb", index: 0, oldParentId: "tb", oldIndex: 1 })).to.be.empty;
     });
 
     it("a new bookmark gets the path of its folder", () => {

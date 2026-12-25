@@ -2,7 +2,7 @@ import { expect } from "chai";
 import { loadModule } from "../setup.js";
 
 const mod = loadModule("src/sync.js");
-const { calcSyncChanges, calcMove, createTombstone, bookmarkKey } = mod;
+const { calcSyncChanges, createTombstone, bookmarkKey } = mod;
 
 describe("Sync Algorithm - Additional Scenarios", () => {
   // ============================================
@@ -83,7 +83,7 @@ describe("Sync Algorithm - Additional Scenarios", () => {
         },
       ];
 
-      const movedTombstone = calcMove({
+      const movedTombstone = createTombstone({
         title: "X",
         url: "http://x.com",
         path: ["Toolbar", "F1"],

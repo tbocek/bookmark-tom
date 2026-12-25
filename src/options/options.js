@@ -1,26 +1,4 @@
-// createWebDAVHeaders, withTimeout and describeTimeout come from webdav.js
-
-/**
- * Can the WebDAV file be reached with these settings? A missing file is fine:
- * the first sync creates it. Throws on network, auth and server errors.
- */
-async function testWebDAVConnection(url, username, password) {
-  let response;
-  try {
-    response = await fetch(
-      url,
-      withTimeout({
-        headers: createWebDAVHeaders(username, password),
-        credentials: "omit",
-      }),
-    );
-  } catch (error) {
-    throw describeTimeout(error);
-  }
-  if (response.status !== 404 && !response.ok) {
-    throw new Error(`HTTP error! status: ${response.status}`);
-  }
-}
+// fetchWebDAV and webdavFolderExists come from webdav.js
 
 document.addEventListener("DOMContentLoaded", () => {
   const saveButton = document.getElementById("save-button");
@@ -71,32 +49,25 @@ document.addEventListener("DOMContentLoaded", () => {
 
   updateTombstoneCount();
 
-  saveButton.addEventListener("click", () => {
-    storeConfiguration();
-  });
-
-  function storeConfiguration() {
+  saveButton.addEventListener("click", async () => {
     statusDiv.innerText = "";
     errorDiv.textContent = "";
+    try {
+      await storeConfiguration();
+      statusDiv.innerText = "Configuration saved.";
+    } catch (error) {
+      errorDiv.textContent = `Error: ${error.message}`;
+    }
+  });
 
-    const webdavUrl = webdavUrlInput.value;
-    const username = usernameInput.value;
-    const password = passwordInput.value;
-    const checkIntervalMinutes = checkIntervalMinutesInput.value;
-    const confirmMode = confirmModeSelect.value;
-
-    browser.storage.sync
-      .set({
-        webdavUrl,
-        webdavUsername: username,
-        webdavPassword: password,
-        checkIntervalMinutes: checkIntervalMinutes,
-        confirmMode,
-      })
-      .then(() => {
-        statusDiv.innerText += "Configuration saved.";
-      });
-    return { webdavUrl, username, password };
+  async function storeConfiguration() {
+    await browser.storage.sync.set({
+      webdavUrl: webdavUrlInput.value,
+      webdavUsername: usernameInput.value,
+      webdavPassword: passwordInput.value,
+      checkIntervalMinutes: checkIntervalMinutesInput.value,
+      confirmMode: confirmModeSelect.value,
+    });
   }
 
   testButton.addEventListener("click", async () => {
@@ -109,17 +80,23 @@ document.addEventListener("DOMContentLoaded", () => {
 
     try {
       spinner.classList.remove("hidden");
-      await testWebDAVConnection(webdavUrl, username, password);
-      storeConfiguration();
-      // Initialize lastSyncedState from remote. A missing or empty file
-      // is fine (first machine); an unreadable one is reported.
-      const init = await browser.runtime.sendMessage({
-        command: "initializeFromRemote",
-      });
-      if (init && init.error) {
-        throw new Error(`Connected, but the file could not be read: ${init.error}`);
+      if (!webdavUrl) {
+        throw new Error("Enter the WebDAV URL");
       }
-      statusDiv.innerText = "Connection successfully tested.";
+      // Reads the file as a sync does. A missing or empty file is fine (the
+      // first sync creates it, if its folder exists); network, login and
+      // server errors and a file that is not a bookmark list are reported.
+      const data = await fetchWebDAV(webdavUrl, username, password);
+      let note = "";
+      if (data === null) {
+        const folder = await webdavFolderExists(webdavUrl, username, password);
+        if (folder === false) {
+          throw new Error("The folder for the file does not exist on the server");
+        }
+        note = " The file does not exist yet: the first sync creates it.";
+      }
+      await storeConfiguration();
+      statusDiv.innerText = `Connection successfully tested.${note} Configuration saved.`;
     } catch (error) {
       console.error(error);
       errorDiv.textContent = `Error: ${error.message}`;
@@ -156,16 +133,40 @@ document.addEventListener("DOMContentLoaded", () => {
       const file = event.target.files[0];
       const reader = new FileReader();
       reader.onload = () => {
-        const config = JSON.parse(reader.result);
+        let config;
+        try {
+          config = JSON.parse(reader.result);
+        } catch (error) {
+          errorDiv.textContent = `Error: ${file.name} is not a configuration file (${error.message})`;
+          return;
+        }
+        // A downloaded configuration (see "Download config") always has the
+        // URL; anything else would blank the settings
+        if (
+          !config ||
+          typeof config !== "object" ||
+          Array.isArray(config) ||
+          typeof config.webdavUrl !== "string"
+        ) {
+          errorDiv.textContent = `Error: ${file.name} is not a configuration file`;
+          return;
+        }
+        statusDiv.innerText = "";
+        errorDiv.textContent = "";
         webdavUrlInput.value = config.webdavUrl || "";
         usernameInput.value = config.webdavUsername || "";
         passwordInput.value = config.webdavPassword || "";
         checkIntervalMinutesInput.value = config.checkIntervalMinutes || "";
         confirmModeSelect.value =
           config.confirmMode === "always" ? "always" : "removals";
-        browser.storage.sync.set(config).then(() => {
-          statusDiv.innerText = "Configuration loaded and saved.";
-        });
+        storeConfiguration().then(
+          () => {
+            statusDiv.innerText = "Configuration loaded and saved.";
+          },
+          (error) => {
+            errorDiv.textContent = `Error: ${error.message}`;
+          },
+        );
       };
       reader.readAsText(file);
     };
@@ -184,9 +185,8 @@ document.addEventListener("DOMContentLoaded", () => {
       });
       await updateTombstoneCount();
       if (result && result.success) {
-        const total =
-          result.clearedLocal + result.clearedBaseline + result.clearedRemote;
-        statusDiv.innerText = `Cleared ${total} tombstone${total !== 1 ? "s" : ""} (${result.clearedLocal} local, ${result.clearedBaseline} baseline, ${result.clearedRemote} remote).`;
+        const total = result.clearedLocal + result.clearedRemote;
+        statusDiv.innerText = `Cleared ${total} tombstone${total !== 1 ? "s" : ""} (${result.clearedLocal} local, ${result.clearedRemote} remote).`;
       } else {
         errorDiv.textContent = `Failed to clear tombstones: ${result?.error || "unknown error"}`;
       }

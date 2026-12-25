@@ -3,7 +3,7 @@ const FAILURES_SHOWN = 3;
 
 /** One local change Firefox refused, as a sentence. */
 function describeFailure(failure) {
-  const name = failure.title || failure.url || "(untitled folder)";
+  const name = failure.title || failure.url || "(no title)";
   const where = (failure.path || []).join(" › ") || "(root)";
   return `Could not ${failure.action} "${name}" in ${where}: ${failure.error}`;
 }

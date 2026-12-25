@@ -7,7 +7,6 @@ const code = fs.readFileSync(filePath, "utf-8");
 const moduleExports = eval(code);
 const calcSyncChanges = moduleExports.calcSyncChanges;
 const createTombstone = moduleExports.createTombstone;
-const calcMove = moduleExports.calcMove;
 
 /**
  * Ordering / churn tests
@@ -87,9 +86,9 @@ describe("Ordering churn - single machine acts, remote untouched", () => {
     const oldRemoteState = baseline();
     const currentRemoteState = baseline();
 
-    // onMoved records calcMove(old location) and the bookmark reappears in F2.
+    // onMoved records a tombstone for the old location and the bookmark reappears in F2.
     // A's, B's and C's indices shift down by one when X leaves F1.
-    const movedTombstone = calcMove({
+    const movedTombstone = createTombstone({
       title: "X",
       url: "http://x.com",
       path: ["Toolbar", "F1"],

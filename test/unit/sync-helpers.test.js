@@ -6,28 +6,75 @@ const {
   arraysEqual,
   bookmarkKey,
   bookmarksEqual,
-  bookmarksEqualExact,
-  match3of4,
   findExact,
-  find3of4,
-  findDifferingAttribute,
   isTombstone,
   isFolder,
   getActive,
   getTombstones,
   createTombstone,
   pathStartsWith,
-  getBookmarksInFolder,
   folderHasContent,
   protectFoldersWithContent,
   diffStates,
   categorizeChanges,
+  baselineAfterApply,
 } = mod;
 
 describe("Sync Helper Functions", () => {
   // ============================================
   // arraysEqual
   // ============================================
+  describe("baselineAfterApply()", () => {
+    const b = (title, index = 0) => ({ title, url: `http://${title}.com`, path: ["Toolbar"], index });
+    const titles = (state) => state.map((e) => `${e.title}@${e.index}`);
+
+    it("records what the sync pulled, and leaves out what failed", () => {
+      const result = baselineAfterApply(
+        [b("X")],
+        { insertions: [b("Y", 1), b("Z", 2)], deletions: [], updates: [] },
+        [b("X"), b("Y", 1)],
+        [{ action: "add", ...b("Z", 2), error: "refused" }],
+      );
+
+      expect(titles(result)).to.deep.equal(["X@0", "Y@1"]);
+    });
+
+    it("records a pulled bookmark the user removed right after: its removal is the user's", () => {
+      const result = baselineAfterApply([b("X")], { insertions: [b("Y", 1)], deletions: [], updates: [] }, [b("X")], []);
+
+      expect(titles(result)).to.deep.equal(["X@0", "Y@1"]);
+    });
+
+    it("drops a deletion only once it happened", () => {
+      const result = baselineAfterApply(
+        [b("X"), b("D", 1), b("K", 2)],
+        { insertions: [], deletions: [b("D", 1), b("K", 2)], updates: [] },
+        [b("X"), b("K", 2)],
+        [],
+      );
+
+      expect(titles(result)).to.deep.equal(["X@0", "K@2"]);
+    });
+
+    it("takes the new position of a reordered bookmark, unless moving it failed", () => {
+      const result = baselineAfterApply(
+        [b("X", 0), b("Y", 1)],
+        {
+          insertions: [],
+          deletions: [],
+          updates: [
+            { oldBookmark: b("X", 0), newBookmark: b("X", 1), changedAttribute: "index" },
+            { oldBookmark: b("Y", 1), newBookmark: b("Y", 0), changedAttribute: "index" },
+          ],
+        },
+        [b("X", 0), b("Y", 1)],
+        [{ action: "reorder", ...b("Y", 0), error: "refused" }],
+      );
+
+      expect(titles(result)).to.deep.equal(["X@1", "Y@1"]);
+    });
+  });
+
   describe("arraysEqual()", () => {
     it("returns true for both null", () => {
       expect(arraysEqual(null, null)).to.be.true;
@@ -172,81 +219,7 @@ describe("Sync Helper Functions", () => {
   });
 
   // ============================================
-  // bookmarksEqualExact (4-of-4: title, url, path, index)
-  // ============================================
-  describe("bookmarksEqualExact()", () => {
-    it("returns true for exact match including index", () => {
-      const a = {
-        title: "X",
-        url: "http://x.com",
-        path: ["Toolbar"],
-        index: 3,
-      };
-      const b = {
-        title: "X",
-        url: "http://x.com",
-        path: ["Toolbar"],
-        index: 3,
-      };
-      expect(bookmarksEqualExact(a, b)).to.be.true;
-    });
-
-    it("returns false when index differs", () => {
-      const a = {
-        title: "X",
-        url: "http://x.com",
-        path: ["Toolbar"],
-        index: 0,
-      };
-      const b = {
-        title: "X",
-        url: "http://x.com",
-        path: ["Toolbar"],
-        index: 1,
-      };
-      expect(bookmarksEqualExact(a, b)).to.be.false;
-    });
-  });
-
-  // ============================================
-  // match3of4
-  // ============================================
-  describe("match3of4()", () => {
-    const base = {
-      title: "X",
-      url: "http://x.com",
-      path: ["Toolbar"],
-      index: 0,
-    };
-
-    it("returns true when all 4 match", () => {
-      expect(match3of4(base, { ...base })).to.be.true;
-    });
-
-    it("returns true when only title differs", () => {
-      expect(match3of4(base, { ...base, title: "Y" })).to.be.true;
-    });
-
-    it("returns true when only url differs", () => {
-      expect(match3of4(base, { ...base, url: "http://other.com" })).to.be.true;
-    });
-
-    it("returns true when only index differs", () => {
-      expect(match3of4(base, { ...base, index: 99 })).to.be.true;
-    });
-
-    it("returns true when only path differs", () => {
-      expect(match3of4(base, { ...base, path: ["Other"] })).to.be.true;
-    });
-
-    it("returns false when 2 differ", () => {
-      expect(match3of4(base, { ...base, title: "Y", url: "http://y.com" })).to
-        .be.false;
-    });
-  });
-
-  // ============================================
-  // findExact / find3of4
+  // findExact
   // ============================================
   describe("findExact()", () => {
     const list = [
@@ -267,77 +240,6 @@ describe("Sync Helper Functions", () => {
     it("returns undefined for empty list", () => {
       const target = { title: "A", url: "http://a.com", path: ["Toolbar"] };
       expect(findExact(target, [])).to.be.undefined;
-    });
-  });
-
-  describe("find3of4()", () => {
-    const list = [
-      {
-        title: "A",
-        url: "http://a.com",
-        path: ["Toolbar"],
-        index: 0,
-      },
-    ];
-
-    it("finds bookmark with 3-of-4 match", () => {
-      const target = {
-        title: "A",
-        url: "http://a.com",
-        path: ["Toolbar"],
-        index: 99,
-      };
-      expect(find3of4(target, list)).to.exist;
-    });
-
-    it("returns undefined when only 2 match", () => {
-      const target = {
-        title: "Z",
-        url: "http://z.com",
-        path: ["Toolbar"],
-        index: 0,
-      };
-      expect(find3of4(target, list)).to.be.undefined;
-    });
-  });
-
-  // ============================================
-  // findDifferingAttribute
-  // ============================================
-  describe("findDifferingAttribute()", () => {
-    const base = {
-      title: "X",
-      url: "http://x.com",
-      path: ["Toolbar"],
-      index: 0,
-    };
-
-    it("returns 'title' when title differs", () => {
-      expect(findDifferingAttribute(base, { ...base, title: "Y" })).to.equal(
-        "title",
-      );
-    });
-
-    it("returns 'url' when url differs", () => {
-      expect(
-        findDifferingAttribute(base, { ...base, url: "http://other.com" }),
-      ).to.equal("url");
-    });
-
-    it("returns 'path' when path differs", () => {
-      expect(
-        findDifferingAttribute(base, { ...base, path: ["Other"] }),
-      ).to.equal("path");
-    });
-
-    it("returns 'index' when index differs", () => {
-      expect(findDifferingAttribute(base, { ...base, index: 5 })).to.equal(
-        "index",
-      );
-    });
-
-    it("returns null when all same", () => {
-      expect(findDifferingAttribute(base, { ...base })).to.be.null;
     });
   });
 
@@ -444,34 +346,6 @@ describe("Sync Helper Functions", () => {
 
     it("returns true for empty folderPath (matches everything)", () => {
       expect(pathStartsWith(["Toolbar"], [])).to.be.true;
-    });
-  });
-
-  // ============================================
-  // getBookmarksInFolder
-  // ============================================
-  describe("getBookmarksInFolder()", () => {
-    const bookmarks = [
-      { title: "A", url: "http://a.com", path: ["Toolbar", "F"] },
-      { title: "B", url: "http://b.com", path: ["Toolbar", "F", "Sub"] },
-      { title: "C", url: "http://c.com", path: ["Toolbar", "G"] },
-      { title: "D", url: "http://d.com", path: ["Toolbar"] },
-    ];
-
-    it("returns bookmarks inside folder", () => {
-      const result = getBookmarksInFolder(bookmarks, ["Toolbar", "F"]);
-      expect(result).to.have.lengthOf(2);
-      expect(result.map((b) => b.title)).to.include.members(["A", "B"]);
-    });
-
-    it("returns nested bookmarks", () => {
-      const result = getBookmarksInFolder(bookmarks, ["Toolbar"]);
-      expect(result).to.have.lengthOf(4); // All have Toolbar as prefix
-    });
-
-    it("returns empty when no matches", () => {
-      const result = getBookmarksInFolder(bookmarks, ["Other"]);
-      expect(result).to.have.lengthOf(0);
     });
   });
 

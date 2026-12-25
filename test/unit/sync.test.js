@@ -7,7 +7,6 @@ const code = fs.readFileSync(filePath, "utf-8");
 const moduleExports = eval(code);
 const calcSyncChanges = moduleExports.calcSyncChanges;
 const createTombstone = moduleExports.createTombstone;
-const calcMove = moduleExports.calcMove;
 
 /**
  * 3-State Sync Tests
@@ -287,10 +286,10 @@ describe("3-State Sync Algorithm", () => {
       expect(result.remoteChanges.insertions[0].title).to.equal("Y");
     });
 
-    it("Case 8: Both add X with different urls, conflict", () => {
+    it("Case 8: Both add X with different urls -> both kept", () => {
       // Initial: empty
       // A adds X url1, syncs -> remote has X url1
-      // B adds X url2, syncs -> conflict: same title, diff url
+      // B adds X url2, syncs -> both exist on both sides
 
       const oldRemoteState = [];
       const currentLocalState = [
@@ -306,13 +305,12 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      // Both added with different urls - could be conflict or both exist
-      // For now, 3-of-4 matching means they're considered "same" bookmark
-      // So this is actually an edit conflict (both changed url from nothing)
-      expect(
-        result.localChanges.insertions.length +
-          result.remoteChanges.insertions.length,
-      ).to.be.greaterThan(0);
+      // Both added with different urls: different bookmarks (the url is
+      // part of the identity), so each side gets the other's
+      expect(result.localChanges.insertions.map((b) => b.url)).to.deep.equal(["http://url1.com"]);
+      expect(result.remoteChanges.insertions.map((b) => b.url)).to.deep.equal(["http://url2.com"]);
+      expect(result.localChanges.deletions).to.be.empty;
+      expect(result.remoteChanges.deletions).to.be.empty;
     });
   });
 
@@ -509,8 +507,8 @@ describe("3-State Sync Algorithm", () => {
       const oldRemoteState = [
         { title: "X", url: "http://x.com", path: ["Toolbar", "A"], index: 0 },
       ];
-      // B moved X from /A to /B - use calcMove to generate tombstone
-      const movedXTombstone = calcMove({
+      // B moved X from /A to /B
+      const movedXTombstone = createTombstone({
         title: "X",
         url: "http://x.com",
         path: ["Toolbar", "A"],
@@ -558,8 +556,8 @@ describe("3-State Sync Algorithm", () => {
         { title: "F2", path: ["Toolbar"], index: 1 },
         { title: "X", url: "http://x.com", path: ["Toolbar", "F1"], index: 0 },
       ];
-      // B moved X from F1 to F2 - use calcMove to generate tombstone
-      const movedXTombstone = calcMove({
+      // B moved X from F1 to F2
+      const movedXTombstone = createTombstone({
         title: "X",
         url: "http://x.com",
         path: ["Toolbar", "F1"],
@@ -777,8 +775,8 @@ describe("3-State Sync Algorithm", () => {
         { title: "F3", path: ["Toolbar"], index: 2 },
         { title: "X", url: "http://x.com", path: ["Toolbar", "F1"], index: 0 },
       ];
-      // B moved X from F1 to F3 - use calcMove to generate tombstone
-      const movedXTombstone = calcMove({
+      // B moved X from F1 to F3
+      const movedXTombstone = createTombstone({
         title: "X",
         url: "http://x.com",
         path: ["Toolbar", "F1"],
@@ -837,8 +835,8 @@ describe("3-State Sync Algorithm", () => {
         { title: "F2", path: ["Toolbar"], index: 1 },
         { title: "X", url: "http://x.com", path: ["Toolbar", "F1"], index: 0 },
       ];
-      // B moved X from F1 to F2 - use calcMove to generate tombstone
-      const movedXTombstone = calcMove({
+      // B moved X from F1 to F2
+      const movedXTombstone = createTombstone({
         title: "X",
         url: "http://x.com",
         path: ["Toolbar", "F1"],
@@ -1090,8 +1088,8 @@ describe("3-State Sync Algorithm", () => {
         },
         { title: "X", url: "http://x.com", path: ["Toolbar"], index: 1 },
       ];
-      // A moved X from Toolbar to Toolbar/F - use calcMove to generate tombstone
-      const movedXTombstone = calcMove({
+      // A moved X from Toolbar to Toolbar/F
+      const movedXTombstone = createTombstone({
         title: "X",
         url: "http://x.com",
         path: ["Toolbar"],
@@ -1507,8 +1505,8 @@ describe("3-State Sync Algorithm", () => {
         // c still at root
         { title: "c", url: "http://c/", path: ["Toolbar"], index: 1 },
       ];
-      // A moved c from Toolbar to Toolbar/F - use calcMove to generate tombstone
-      const movedCTombstone = calcMove({
+      // A moved c from Toolbar to Toolbar/F
+      const movedCTombstone = createTombstone({
         title: "c",
         url: "http://c/",
         path: ["Toolbar"],
@@ -1601,8 +1599,8 @@ describe("3-State Sync Algorithm", () => {
           deletedAt: Date.now() - 100000,
         },
       ];
-      // A moved c from Toolbar to Toolbar/F - use calcMove to generate tombstone
-      const movedCTombstone = calcMove({
+      // A moved c from Toolbar to Toolbar/F
+      const movedCTombstone = createTombstone({
         title: "c",
         url: "http://c/",
         path: ["Toolbar"],
@@ -1650,8 +1648,8 @@ describe("3-State Sync Algorithm", () => {
         { title: "c", url: "http://c/", path: ["Toolbar", "F"], index: 0 },
         { title: "d", url: "http://d/", path: ["Toolbar"], index: 11 },
       ];
-      // A moved d from Toolbar to Toolbar/F - use calcMove to generate tombstone
-      const movedDTombstone = calcMove({
+      // A moved d from Toolbar to Toolbar/F
+      const movedDTombstone = createTombstone({
         title: "d",
         url: "http://d/",
         path: ["Toolbar"],
@@ -1745,7 +1743,7 @@ describe("3-State Sync Algorithm", () => {
       );
 
       // Should NOT be a conflict - B didn't edit F, just the index shifted
-      // 3-of-4 match: title ✓, url ✓ (both empty), path ✓, index ✗
+      // Same title, url (none) and path: the same folder, the index is ignored
       // The folder should be deleted, and "f" should be pushed to remote
       expect(result.localChanges.deletions).to.have.lengthOf(1);
       expect(result.localChanges.deletions[0].title).to.equal("F");
@@ -1782,7 +1780,7 @@ describe("3-State Sync Algorithm", () => {
         currentRemoteState,
       );
 
-      // 3-of-4 match: title ✓, url ✓, path ✓, index ✗ -> still a match
+      // Same title, url and path: the same bookmark, the index is ignored
       // Should NOT conflict, just delete X
       expect(result.localChanges.deletions).to.have.lengthOf(1);
       expect(result.localChanges.deletions[0].title).to.equal("X");

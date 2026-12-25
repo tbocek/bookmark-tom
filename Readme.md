@@ -4,9 +4,9 @@
 
 **Why**: Since I have multiple machines which are synchronized with Nextcloud, I also wanted a simple solution for syncing bookmarks. Unfortunately, the export/import feature of Firefox creates files with modified content and a new timestamp, so I ended up with a lot of conflicts. Another option is to use FireFox sync, but this requires yet another account, or alternatively [self-host](https://github.com/mozilla-services/syncstorage-rs) it. Both options are not optimal and I wanted to have something that works with my existing setup. Also, I wanted to try GenAI, so this seems like a good real-world project ([read my findings](Background.md)).
 
-**How**: Plain Javascript with HTML/CSS with ~650 lines of code.
+**How**: Plain JavaScript with HTML/CSS, no build step and no runtime dependencies.
 
-**Limitations**: Since the id of the bookmarks are not exposed via API, detecting changes is a bit cumbersome. Thus, changes of those bookmarks updates are presented to the user for a final check.
+**Limitations**: Bookmark ids differ between browsers, so the sync identifies a bookmark by its title, url and folder. A bookmark with a new title, url or folder is seen as removed and added again. Separators and folders without a name are not synced.
 
 [![Tom's Bookmark Saver](https://img.youtube.com/vi/Cs-66kEOFVY/0.jpg)](https://www.youtube.com/watch?v=Cs-66kEOFVY "Tom's Bookmark Saver")
 
@@ -48,17 +48,17 @@ To make this extension/addon work, setup your webdav settings as shown in this s
 
 ![setup](setup.png)
 
-You can test your configuration before saving it.
+"Test connection" reads the file on WebDAV to check the settings and saves them if that works. If the file does not exist yet, it checks that its folder does: the first sync creates the file, but not the folder.
 
 ### Synchronization
 
-As soon as the config is working (make sure you see no errors in the sync popup). On successful sync, it should look like this:
+Once the configuration works, check the sync popup for errors. After a successful sync, it looks like this:
 
 ![popup](popup.png)
 
-If something is wrong, the error message is shown in this popup. One possible issue is that if the file does not exist, it shows an error message. Thus, the file needs to be added manually.
+If something is wrong, the error message is shown in this popup. The WebDAV folder has to exist; if the file does not exist yet, the first sync creates it.
 
-Once, the webdav folder is setup and the fil exists, synchronization can start. Changes are applied automatically as long as no bookmark would be removed from this browser and no more than 10 bookmarks change at once. Moves, renamed titles and position changes count as kept. Otherwise a confirmation screen opens. To confirm every change, set "Ask before applying sync changes" to "Always" in the options. Depending on if it is a local sync or remote sync the following screen is shown:
+Once the WebDAV folder is set up, synchronization can start. Changes are applied automatically as long as no bookmark would be removed from this browser and no more than 10 bookmarks change at once. Moves, renamed titles and position changes count as kept. Otherwise a confirmation screen opens. To confirm every change, set "Ask before applying sync changes" to "Always" in the options. Depending on if it is a local sync or remote sync the following screen is shown:
 
 For local changes:
 
@@ -110,32 +110,22 @@ The current implementation uses a 3-way merge algorithm with three states:
 ```
 
 **The three states:**
-1. **oldRemoteState**: Snapshot of remote at last successful sync (baseline)
+1. **oldRemoteState**: The bookmarks as this machine and WebDAV agreed on them at the last successful sync (baseline, no tombstones)
 2. **currentLocalState**: Current local bookmarks (what the user has now)
 3. **currentRemoteState**: Fresh remote state fetched at sync time
 
 By comparing both local and remote against the **same baseline** (oldRemoteState), we can accurately determine:
 - What changed locally since last sync
 - What changed remotely since last sync
-- Whether changes conflict or can be merged
+- Whether a bookmark missing on one side was deleted there or added on the other
 
 ### Bookmark Matching Strategy
 
-The algorithm uses two matching strategies:
+A bookmark is identified by its **title, url and path** (folder hierarchy). Its position (`index`) is not part of the identity:
 
-#### 4-of-4 Exact Matching (Internal Logic)
-Two bookmarks are considered "the same" only if **all 4 attributes match**:
-- `title`
-- `url`
-- `path` (folder hierarchy)
-- `index` (position within folder)
-
-This is used for internal state tracking. A "move" operation is detected as a delete at the old location + insert at the new location.
-
-#### 3-of-4 Matching (Conflict Detection)
-Two bookmarks are considered "the same bookmark" if **3 out of 4 attributes match**. This is used to detect when the same bookmark was modified differently on each side.
-
-Example: If Machine A changes a bookmark's title and Machine B changes its URL, 3-of-4 matching identifies them as the same bookmark and merges both changes.
+- Same title, url and path at a different index: the same bookmark at a new position. The sync only moves it.
+- Two copies with the same title and url in one folder are one bookmark to the sync. The extension merges them, and folders with the same name in one folder too: at startup, and whenever you add, move or change a bookmark.
+- A new title, url or folder: the old bookmark is removed and a new one is added (delete + insert). The confirmation page shows such a pair as one change (a new title, a new url or a move).
 
 ### Tombstones
 
@@ -154,43 +144,41 @@ When a bookmark or folder is deleted, a **tombstone** record is created instead 
 Tombstones serve several purposes:
 - Propagate deletions to other machines during sync
 - Distinguish "deleted" from "never existed"
-- Enable conflict detection (deleted vs modified)
 
-Tombstones are automatically cleaned up when:
+Tombstones are cleaned up when:
 - The bookmark is recreated (revived)
 - A folder tombstone exists but the folder has content (folder survives)
+- You clear them in the options ("Clear tombstones older than"). A machine that has not synced since then may bring those bookmarks back.
 
-### Conflict Types
+### No Conflicts to Resolve
 
-#### Edit Conflict
-Both sides modified the same attribute of the same bookmark differently.
+The sync never asks you to choose between two versions of a bookmark. A bookmark with a new title, url or folder counts as a new bookmark, so edits on two machines never collide: each edit removes the old version and adds a new one, and both new versions are kept.
 
 ```
 Baseline:    { title: "News", url: "https://news.com" }
 Local:       { title: "Daily News", url: "https://news.com" }
 Remote:      { title: "Tech News", url: "https://news.com" }
                      ↓
-             CONFLICT: title changed differently
+Result:      both "Daily News" and "Tech News"
 ```
 
-**Resolution**: User chooses "Local Master" or "Remote Master"
+The same happens when one machine changes the title and the other the url (both versions are kept, not merged into one), or when two machines move the same bookmark into different folders (it ends up in both). Remove the version you do not want; the removal syncs like any other.
 
-#### Delete vs Edit Conflict
-One side deleted the bookmark while the other modified it.
+A deletion only removes the version the deleting machine knew:
 
 ```
 Baseline:    { title: "News", url: "https://news.com" }
 Local:       (deleted)
 Remote:      { title: "News", url: "https://news.com/updated" }
                      ↓
-             CONFLICT: deleted vs modified
+Result:      "News" with https://news.com/updated stays
 ```
 
-**Resolution**: User chooses to keep the deletion or restore the modified version
+Positions are merged per bookmark: a position changed on the syncing machine wins over one changed on WebDAV; otherwise the position from WebDAV is used. After applying the changes, the sync puts each folder whose order differs into the merged order, so a folder sorted on one machine arrives sorted, and a new or renamed folder keeps its place.
 
 ### Corner Cases and Edge Scenarios
 
-#### Index-Only Changes Are Not Conflicts
+#### Index-Only Changes
 
 When a bookmark's position changes as a **side effect** of another operation (adding/removing a sibling), this is not considered an intentional edit:
 
@@ -198,7 +186,7 @@ When a bookmark's position changes as a **side effect** of another operation (ad
 Machine A: Deletes bookmark X at index 2
 Machine B: Adds bookmark Y at index 1 (shifts X to index 3)
                      ↓
-           NO CONFLICT - deletion proceeds, Y stays at index 1
+           The deletion proceeds, Y stays at index 1
 ```
 
 Rationale: The user on Machine B didn't intentionally "edit" X's index - it shifted automatically.
@@ -215,7 +203,7 @@ Machine B: Has folder F with bookmarks a, b
            A syncs first → remote has F with a, b, c
            B syncs → sees F was "deleted" locally but remote has c
                      ↓
-           NOT A CONFLICT - folder F survives with only c
+           Folder F survives with only c
            (a and b are deleted as B intended, c is new so it stays)
 ```
 
@@ -223,19 +211,18 @@ Machine B: Has folder F with bookmarks a, b
 
 #### Folder Deletion with Modified Content
 
-When a folder is deleted on one machine but existing content is modified on another:
+When a folder is deleted on one machine but a bookmark in it is changed on another:
 
 ```
 Machine A: Has folder F with bookmark X
 Machine B: Has folder F with bookmark X
            B deletes folder F
-           A modifies X's title
+           A renames X to X2
            Both sync
                      ↓
-           CONFLICT - folder deleted vs content modified
+           Folder F survives with only X2
+           (X is deleted as B intended; X2 is a new bookmark B never saw)
 ```
-
-**Resolution**: User chooses whether to restore folder with modified content or proceed with deletion.
 
 #### Move Into Deleted Folder
 
@@ -248,7 +235,7 @@ Machine B: Has root bookmark c, empty folder F
            A moves c into folder F
            Both sync
                      ↓
-           NOT A CONFLICT - F survives with c inside
+           F survives with c inside
            (F was empty when deleted, now has content)
 ```
 
@@ -261,33 +248,32 @@ Machine B: Has F1/F2/X
            A adds Y to F2
            Both sync
                      ↓
-           NOT A CONFLICT - F1 and F2 survive with only Y
+           F1 and F2 survive with only Y
            (X is deleted, Y is new content)
 ```
 
 #### Concurrent Identical Changes
 
-When both machines make the same change, no conflict or duplicate occurs:
+When both machines make the same change, no duplicate occurs:
 
 ```
 Machine A: Renames X to Y
 Machine B: Renames X to Y
            Both sync
                      ↓
-           NO CONFLICT - both agree, result is Y
+           Both agree, the result is Y
 ```
 
-#### Merge of Non-Conflicting Edits
+#### Bookmark Added Again
 
-When both machines edit different attributes of the same bookmark:
+A bookmark that another machine deleted can be added again:
 
 ```
-Baseline:    { title: "Site", url: "https://old.com", path: ["Root"] }
-Local:       { title: "New Site", url: "https://old.com", path: ["Root"] }
-Remote:      { title: "Site", url: "https://new.com", path: ["Root"] }
+Machine A: Deletes X, syncs → WebDAV has a tombstone for X
+Machine B: Syncs (X is deleted there too), then adds X again
+           B syncs
                      ↓
-           NO CONFLICT - merge both changes
-Result:      { title: "New Site", url: "https://new.com", path: ["Root"] }
+           X stays and is pushed to WebDAV; its tombstone is removed
 ```
 
 ### Multi-Machine Sync Scenarios
@@ -309,7 +295,8 @@ Machine A, B, C all start with same bookmarks
 4. A syncs again:
    - Sees F tombstone from B
    - A still has F locally
-   - Result: A deletes F (if empty) or shows conflict (if A added content)
+   - Result: A deletes F, unless A added something to F since its last sync;
+     then F stays with that content
 ```
 
 ### Preventing Sync Loops
@@ -332,20 +319,24 @@ This prevents:
 
 A change the user makes while a sync applies its changes is still recorded. That sync then writes nothing to WebDAV, and the next sync starts from the new state.
 
-### Folders Without a Name
+### Folders Without a Name and Separators
 
 A path cannot name a folder without a name, so such folders are not synced, nor is anything inside them. Moving a bookmark into one removes it from the sync (and from your other machines); moving it out adds it again.
+
+When another machine deletes a folder, the sync first deletes what it knows inside, then the folder, with any separators and empty folders left in it, only if no bookmark is left in it. A folder that still holds bookmarks in a folder without a name, or bookmarks put there while the sync ran, is kept, and comes back on the other machines.
+
+Separators are not synced either: they all look alike, so the sync cannot tell one from another. Each machine keeps its own. Positions are counted without separators and folders without a name, so machines with different separators still agree on the order of the bookmarks, and a bookmark the sync places goes right before the one that follows it, leaving the separators where they are.
 
 ## Synchronization Triggers
 
 ### Automatic Sync
-- The extension can automatically synchronize bookmarks at regular intervals. This is controlled by a background timer that checks for changes based on the configured interval.
+- A timer syncs at a regular interval, set in the options (default: every 5 minutes).
 
 ### Manual Sync
-- Users can manually trigger a synchronization by sending a message to the extension.
+- "Sync now" in the popup starts a sync right away.
 
 ### Event-Driven Sync
-- The extension listens for changes in local bookmarks (e.g., creation, deletion, movement) and can trigger a synchronization process in response.
+- A bookmark change in this browser starts a sync one second later. Further changes within that second restart the wait.
 
 ## Browser Compatibility
-While the extension works with Firefox, it does not work with Fennec / Firefox for Android or Wolvic due to no supporting the [bookmark API](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks).
+The extension works with Firefox 140 or newer on the desktop. It does not work with Fennec / Firefox for Android or Wolvic due to no supporting the [bookmark API](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks).

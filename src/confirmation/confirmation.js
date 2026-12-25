@@ -9,13 +9,14 @@ function findChangedAttribute(a, b) {
   return null;
 }
 
-// Convert 3-of-4 matching insert/delete pairs into updates for display
+// Show an insertion and a deletion of the same bookmark (same title and
+// path, same title and url, or same url and path) as one change
 function groupChangesForDisplay(changes) {
   let insertions = [...(changes.insertions || [])];
   let deletions = [...(changes.deletions || [])];
   const updates = [...(changes.updates || [])];
 
-  // Helper to check same title + path (position change)
+  // Helper to check same title + path (a new url)
   const isSameTitlePath = (a, b) => {
     if (a.title !== b.title) return false;
     const pathA = (a.path || []).join("/");
@@ -28,7 +29,7 @@ function groupChangesForDisplay(changes) {
     return a.title === b.title && (a.url || "") === (b.url || "");
   };
 
-  // PASS 1: Match position changes first (same title + path, different index)
+  // PASS 1: Match new urls (same title + path)
   let remainingInsertions = [];
   for (const ins of insertions) {
     const matchIdx = deletions.findIndex((del) => isSameTitlePath(ins, del));
@@ -57,6 +58,30 @@ function groupChangesForDisplay(changes) {
         oldBookmark: del,
         newBookmark: ins,
         changedAttribute: attr,
+      });
+    } else {
+      remainingInsertions.push(ins);
+    }
+  }
+
+  // PASS 3: Match new titles (same url + path). Folders have no url, so
+  // nothing shows that two of them are the same one.
+  insertions = remainingInsertions;
+  remainingInsertions = [];
+  for (const ins of insertions) {
+    const matchIdx = ins.url
+      ? deletions.findIndex(
+          (del) =>
+            del.url === ins.url &&
+            (del.path || []).join("/") === (ins.path || []).join("/"),
+        )
+      : -1;
+    if (matchIdx !== -1) {
+      const del = deletions.splice(matchIdx, 1)[0];
+      updates.push({
+        oldBookmark: del,
+        newBookmark: ins,
+        changedAttribute: "title",
       });
     } else {
       remainingInsertions.push(ins);
@@ -114,19 +139,10 @@ function plural(count, one, many) {
   return `${count} ${count === 1 ? one : many}`;
 }
 
-const FAILURE_VERBS = {
-  add: "add",
-  delete: "delete",
-  move: "move",
-  change: "change",
-  reorder: "reorder",
-};
-
 /** One local change Firefox refused, as a sentence. */
 function describeFailure(failure) {
-  const verb = FAILURE_VERBS[failure.action] || failure.action;
-  const name = failure.title || failure.url || "(untitled folder)";
-  return `Could not ${verb} "${name}" in ${formatPath(failure.path)}: ${failure.error}`;
+  const name = failure.title || failure.url || "(no title)";
+  return `Could not ${failure.action} "${name}" in ${formatPath(failure.path)}: ${failure.error}`;
 }
 
 /**

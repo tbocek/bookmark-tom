@@ -7,7 +7,6 @@ const code = fs.readFileSync(filePath, "utf-8");
 const moduleExports = eval(code);
 const calcSyncChanges = moduleExports.calcSyncChanges;
 const createTombstone = moduleExports.createTombstone;
-const calcMove = moduleExports.calcMove;
 
 /**
  * Edge cases around the move detection in mergeStates (findMovedCopy /
@@ -264,7 +263,7 @@ describe("Move detection - edge cases", () => {
           path: ["Toolbar", "C"],
           index: 0,
         },
-        calcMove({
+        createTombstone({
           title: "X",
           url: "http://x.com",
           path: ["Toolbar", "A"],
@@ -330,7 +329,7 @@ describe("Move detection - edge cases", () => {
           path: ["Toolbar", "F3"],
           index: 0,
         },
-        calcMove({
+        createTombstone({
           title: "X",
           url: "http://x.com",
           path: ["Toolbar", "F1"],
@@ -407,7 +406,7 @@ describe("Move detection - edge cases", () => {
           path: ["Toolbar", "F2"],
           index: 0,
         },
-        calcMove({
+        createTombstone({
           title: "X",
           url: "http://x.com",
           path: ["Toolbar", "F1"],
@@ -465,7 +464,7 @@ describe("Move detection - edge cases", () => {
           path: ["Toolbar", "F"],
           index: 0,
         },
-        calcMove({
+        createTombstone({
           title: "R",
           url: "http://r.com",
           path: [],
@@ -610,7 +609,7 @@ describe("Move detection - edge cases", () => {
             path: ["Toolbar", "F2"],
             index: 0,
           },
-          calcMove({
+          createTombstone({
             title: "X",
             url: "http://x.com",
             path: ["Toolbar", "F1"],

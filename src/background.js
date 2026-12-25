@@ -101,7 +101,7 @@ function createApplyFailedError(failures) {
 /**
  * Determine if a tombstone should be kept or filtered out
  * - Folder tombstones: remove if folder has content (path prefix check)
- * - All tombstones: remove if revived (exact 4-of-4 match)
+ * - All tombstones: remove if revived (same title, url and path)
  */
 function shouldKeepTombstone(tombstone, activeBookmarks) {
   // For folders: check if any bookmark has path inside this folder
@@ -113,7 +113,7 @@ function shouldKeepTombstone(tombstone, activeBookmarks) {
     if (hasContent) return false; // folder has content, remove tombstone
   }
 
-  // For bookmarks (and folders without content): check if revived (3-of-3 match)
+  // For bookmarks (and folders without content): check if revived
   const revived = activeBookmarks.some((bm) => bookmarksEqual(tombstone, bm));
   if (revived) return false; // bookmark revived, remove tombstone
 
@@ -224,59 +224,26 @@ function needsConfirmation(
 //************************** DUPLICATE REMOVAL **************************
 
 /**
- * Recursively create tombstones for all contents of a folder at the path it
- * had (removeDuplicateBookmarks merges a folder away)
+ * Remove other copies of a bookmark in its folder (same title and url): the
+ * sync identifies bookmarks by title, url and path, so copies are one and the
+ * same to it. The one just created, changed or moved is kept. A duplicate
+ * folder is merged into the kept one first; only then can its contents hold
+ * copies too, so only then are they checked.
  *
- * @param {string} folderId - The folder (current location)
- * @param {string[]} oldFolderPath - The old path where the folder used to be (including folder name)
- */
-async function createTombstonesForFolderContents(folderId, oldFolderPath) {
-  const children = await browser.bookmarks.getChildren(folderId);
-
-  for (const child of children) {
-    // A folder without a name is not synced, nor is anything in it
-    if (!child.url && child.title === "") continue;
-
-    // Create tombstone for this child at its old path
-    const tombstone = createTombstone({
-      title: child.title,
-      url: child.url,
-      path: oldFolderPath,
-      index: child.index,
-    });
-    await addLocalTombstoneDirectly(tombstone, bookmarksEqual);
-
-    // If child is a folder, recurse into it
-    if (!child.url) {
-      const childOldPath = [...oldFolderPath, child.title];
-      await createTombstonesForFolderContents(child.id, childOldPath);
-    }
-  }
-}
-
-/**
- * Find and remove duplicate bookmarks (same title, url, path - different index)
- * This is needed because with 3-of-3 matching, duplicates at same path are considered identical
- *
- * For folders: merge contents into the kept folder before removing duplicate,
- * then recursively check children for duplicates
- * For bookmarks: simply remove the duplicate
+ * These are the extension's own changes (ownBookmarks), not recorded as the
+ * user's. No tombstones: the removed copies have exactly the same title, url
+ * and path as what is kept.
  *
  * @param {string} bookmarkId - The bookmark that was just created/changed/moved
- * @param {boolean} recursive - Whether to recursively check children (default: true)
  * @returns {Promise<void>}
  */
-async function removeDuplicateBookmarks(bookmarkId, recursive = true) {
+async function removeDuplicateBookmarks(bookmarkId) {
   try {
     const [bookmark] = await browser.bookmarks.get(bookmarkId);
-    if (!bookmark) return;
+    if (!bookmark || isSeparator(bookmark)) return;
 
-    // Get the parent folder's children
     const siblings = await browser.bookmarks.getChildren(bookmark.parentId);
-
     const isFolder = !bookmark.url;
-
-    // Find duplicates (same title, url, but different id)
     const duplicates = siblings.filter(
       (sib) =>
         sib.id !== bookmarkId &&
@@ -284,49 +251,20 @@ async function removeDuplicateBookmarks(bookmarkId, recursive = true) {
         (sib.url || "") === (bookmark.url || ""),
     );
 
-    // Remove duplicates (keep the one that was just created/changed). These
-    // are the extension's own changes, not recorded as the user's.
     for (const dup of duplicates) {
       if (isFolder) {
-        // For folders: merge contents before removing. null: inside a
-        // folder without a name, which is not synced.
-        const dupFolderPath = await getBookmarkPath(dup.id);
-
-        // Create tombstones for all contents recursively (before moving)
-        if (dupFolderPath) {
-          await createTombstonesForFolderContents(dup.id, dupFolderPath);
-        }
-
-        // Move direct children to kept folder
         const dupChildren = await browser.bookmarks.getChildren(dup.id);
         for (const child of dupChildren) {
           await ownBookmarks.move(child.id, { parentId: bookmarkId });
         }
-
-        // Create tombstone for the duplicate folder itself
-        const parentPath = await getBookmarkPath(dup.parentId);
-        if (parentPath) {
-          const folderTombstone = createTombstone({
-            title: dup.title,
-            path: parentPath,
-            index: dup.index,
-          });
-          await addLocalTombstoneDirectly(folderTombstone, bookmarksEqual);
-        }
-
-        // Now remove the empty duplicate folder
-        await ownBookmarks.remove(dup.id);
-      } else {
-        // For bookmarks: simply remove duplicate
-        await ownBookmarks.remove(dup.id);
       }
+      await ownBookmarks.remove(dup.id);
     }
 
-    // Recursively check children for duplicates (after merging)
-    if (recursive && isFolder) {
+    if (isFolder && duplicates.length > 0) {
       const children = await browser.bookmarks.getChildren(bookmarkId);
       for (const child of children) {
-        await removeDuplicateBookmarks(child.id, true);
+        await removeDuplicateBookmarks(child.id);
       }
     }
   } catch (e) {
@@ -334,27 +272,76 @@ async function removeDuplicateBookmarks(bookmarkId, recursive = true) {
   }
 }
 
+/**
+ * Merge the copies that exist already: two bookmarks with the same title and
+ * url in one folder, or two folders of the same name (their contents go into
+ * the first). The listeners do this for each bookmark the user touches; copies
+ * from before, or made while the extension did not run, would otherwise undo
+ * changes from other machines (a deletion removes one copy, the other is
+ * pushed back). Separators and folders without a name are not synced and are
+ * left alone. Reads the tree once; only folders with copies cost more.
+ */
+async function removeAllDuplicates() {
+  const mergeIn = async (folderId) => {
+    const kept = new Map();
+    for (const child of await browser.bookmarks.getChildren(folderId)) {
+      const key = childKey(child);
+      if (key === null) continue;
+      const first = kept.get(key);
+      if (!first) {
+        kept.set(key, child);
+        continue;
+      }
+      if (!child.url) {
+        for (const inner of await browser.bookmarks.getChildren(child.id)) {
+          await ownBookmarks.move(inner.id, { parentId: first.id });
+        }
+      }
+      await ownBookmarks.remove(child.id);
+    }
+    for (const node of kept.values()) {
+      if (!node.url) await mergeIn(node.id);
+    }
+  };
+  const walk = async (folder) => {
+    const children = folder.children || [];
+    const keys = children.map(childKey).filter((key) => key !== null);
+    if (new Set(keys).size !== keys.length) {
+      await mergeIn(folder.id);
+      return;
+    }
+    for (const child of children) {
+      if (child.children && childKey(child) !== null) await walk(child);
+    }
+  };
+  const [root] = await browser.bookmarks.getTree();
+  for (const rootFolder of root.children || []) {
+    await walk(rootFolder);
+  }
+}
+
 //************************** UI FUNCTIONS **************************
 
+/** Does `tab` still show the confirmation page? */
+function isConfirmationPage(tab) {
+  const url = browser.runtime.getURL("confirmation/confirmation.html");
+  return typeof tab.url === "string" && tab.url.startsWith(url);
+}
+
 /**
+ * Open (or reload) the confirmation page for these changes.
+ * @param {Object} changes - { localChanges, remoteChanges }
+ * @param {Array} remoteBookmarks - The WebDAV file the changes were made from
  * @param {Object} [syncData] - What Proceed needs besides the changes:
  *   remoteState, pendingNewState, pendingDebugLog, localVersion (see applySync)
  */
-async function displayConfirmationPage(
-  changes,
-  action,
-  localBookmarks,
-  remoteBookmarks,
-  syncData = {},
-) {
+async function displayConfirmationPage(changes, remoteBookmarks, syncData = {}) {
   const { localChanges, remoteChanges } = changes;
 
   // Store in memory for confirmation page and handlers (avoids storage)
   confirmationData = {
     localChanges,
     remoteChanges,
-    action,
-    localBookmarks,
     remoteBookmarks,
     pendingNewState: null,
     ...syncData,
@@ -367,7 +354,7 @@ async function displayConfirmationPage(
   if (confirmationTabId !== null) {
     try {
       const existingTab = await browser.tabs.get(confirmationTabId);
-      if (existingTab && existingTab.url === confirmationPageUrl) {
+      if (existingTab && isConfirmationPage(existingTab)) {
         await browser.tabs.update(confirmationTabId, { active: true });
         await browser.tabs.reload(confirmationTabId);
         return;
@@ -408,12 +395,25 @@ async function displayConfirmationPage(
  */
 async function closeConfirmationWindow({ restoreFocus = true } = {}) {
   if (confirmationTabId !== null) {
+    const tabId = confirmationTabId;
+    confirmationTabId = null;
+    let tab = null;
     try {
-      await browser.tabs.remove(confirmationTabId);
+      tab = await browser.tabs.get(tabId);
     } catch (e) {
       // Tab already closed
     }
-    confirmationTabId = null;
+    // The user opened another page in that tab: it is theirs now, and they
+    // are looking at it
+    if (tab && !isConfirmationPage(tab)) {
+      previousTabId = null;
+      return;
+    }
+    try {
+      await browser.tabs.remove(tabId);
+    } catch (e) {
+      // Tab already closed
+    }
   }
 
   if (restoreFocus && previousTabId) {
@@ -424,14 +424,6 @@ async function closeConfirmationWindow({ restoreFocus = true } = {}) {
     }
   }
 
-  await browser.storage.local.remove([
-    "localChanges",
-    "remoteChanges",
-    "action",
-    "localBookmarks",
-    "remoteBookmarks",
-    "conflicts",
-  ]);
   previousTabId = null;
 }
 
@@ -440,10 +432,15 @@ async function closeConfirmationWindow({ restoreFocus = true } = {}) {
  * or waiting behind a notification was computed against the old state.
  */
 async function finishSync({ restoreFocus = true } = {}) {
-  pendingConfirmation = null;
   confirmationData = null;
-  await browser.notifications.clear("bookmark-sync");
+  await dropPendingConfirmation();
   await closeConfirmationWindow({ restoreFocus });
+}
+
+/** Forget the confirmation waiting behind the notification. */
+async function dropPendingConfirmation() {
+  pendingConfirmation = null;
+  await browser.notifications.clear("bookmark-sync");
 }
 
 //************************** SYNC ORCHESTRATION **************************
@@ -532,6 +529,7 @@ async function syncAllBookmarksOnce(
   // missing, so the merge would bring removed bookmarks back. Recording them
   // schedules a new sync.
   if (pendingLocalEvents > 0) {
+    await setSyncStatus("Recording bookmark changes, the sync follows");
     return;
   }
   const localVersion = localEventCount;
@@ -576,30 +574,22 @@ async function syncAllBookmarksOnce(
   }
 
   // Get last synced state (oldRemoteState)
-  const oldRemoteState = normalizeStoredState(
+  let oldRemoteState = normalizeStoredState(
     await getLastSyncedState(),
     rootNames,
   );
+  // None (storage cleared while Firefox runs): the bookmarks here, as at
+  // startup. What WebDAV lacks is pushed, what only it has is added here, and
+  // its tombstones still remove what they name. Saved now, so that changes
+  // from here on are recorded against it.
+  if (oldRemoteState.length === 0) {
+    oldRemoteState = localBookmarks;
+    await saveLastSyncedState(localBookmarks);
+  }
 
   // Current remote state. `remoteData` stays as read: the checks before each
   // write compare the file with it.
   const currentRemoteState = normalizeStoredState(remoteData, rootNames);
-
-  // If no baseline exists (first sync or cleared storage), local is master
-  // Push local to remote and set baseline
-  if (!oldRemoteState || oldRemoteState.length === 0) {
-    if (localChangedSince(localVersion)) throw createLocalChangedError();
-    await updateWebDAVIfUnchanged(
-      url,
-      username,
-      password,
-      localBookmarks,
-      remoteData,
-    );
-    await saveLastSyncedState(localBookmarks);
-    await setSyncStatus(`Initial sync (local master): ${formatSyncTime()}`);
-    return;
-  }
 
   // Calculate changes using 3-state sync algorithm
   const { localChanges, remoteChanges, newState } = calcSyncChanges(
@@ -608,7 +598,50 @@ async function syncAllBookmarksOnce(
     currentRemoteState,
   );
 
-  // Build debug log entry (will be saved after Proceed, shown in console now)
+  // Check if there are any changes
+  const anyChanges = hasChanges(localChanges) || hasChanges(remoteChanges);
+
+  // Even if no sync changes, filter out stale tombstones (revived items)
+  if (!anyChanges) {
+    const remoteActive = getActive(currentRemoteState);
+    const remoteTombstones = getTombstones(currentRemoteState);
+    const filteredTombstones = remoteTombstones.filter((tombstone) =>
+      shouldKeepTombstone(tombstone, localBookmarks),
+    );
+
+    // Rewrite the file if tombstones changed, or to replace translated root
+    // folder names with the sync names. A rewrite writes the remote as read
+    // here (normalizeStoredState), but its other differences alone are no
+    // reason for one: a machine with an earlier version writes them back,
+    // and the two would take turns rewriting the file.
+    const renamed =
+      JSON.stringify(canonicalizeRootNames(remoteData, rootNames)) !==
+      JSON.stringify(remoteData);
+    if (filteredTombstones.length !== remoteTombstones.length || renamed) {
+      const newRemoteData = [...remoteActive, ...filteredTombstones];
+      await updateWebDAVIfUnchanged(
+        url,
+        username,
+        password,
+        newRemoteData,
+        remoteData,
+      );
+      await saveLocalTombstones(filteredTombstones);
+    }
+    // This browser and WebDAV agree, also on what both got since the last
+    // saved baseline (e.g. the same bookmark added on two machines). Without
+    // it in the baseline, removing it later would look like the other side's
+    // addition and bring it back.
+    if (!localChangedSince(localVersion)) {
+      await saveLastSyncedState(localBookmarks);
+    }
+    // Whatever waited for confirmation before is out of date
+    await dropPendingConfirmation();
+    await setSyncStatus(`Last sync: ${formatSyncTime()}`);
+    return;
+  }
+
+  // Debug log entry: shown in the console now, saved when the sync is applied
   const buildDebugLog = () => {
     const short = (str, len = 7) => {
       if (!str) return "";
@@ -658,46 +691,6 @@ async function syncAllBookmarksOnce(
   console.log("remote.upd:", pendingDebugLog.changes.remoteUpd);
   console.log("=== END ===");
 
-  // Check if there are any changes
-  const hasChanges =
-    localChanges.insertions.length > 0 ||
-    localChanges.deletions.length > 0 ||
-    localChanges.updates.length > 0 ||
-    remoteChanges.insertions.length > 0 ||
-    remoteChanges.deletions.length > 0 ||
-    remoteChanges.updates.length > 0;
-
-  // Even if no sync changes, filter out stale tombstones (revived items)
-  if (!hasChanges) {
-    const remoteActive = getActive(currentRemoteState);
-    const remoteTombstones = getTombstones(currentRemoteState);
-    const filteredTombstones = remoteTombstones.filter((tombstone) =>
-      shouldKeepTombstone(tombstone, localBookmarks),
-    );
-
-    // Rewrite the file if tombstones changed, or to replace translated root
-    // folder names with the sync names (keep remote active otherwise). Not
-    // for the other differences normalizeStoredState removes: a machine with
-    // an earlier version writes those back, and the two would take turns
-    // rewriting the file.
-    const renamed =
-      JSON.stringify(canonicalizeRootNames(remoteData, rootNames)) !==
-      JSON.stringify(remoteData);
-    if (filteredTombstones.length !== remoteTombstones.length || renamed) {
-      const newRemoteData = [...remoteActive, ...filteredTombstones];
-      await updateWebDAVIfUnchanged(
-        url,
-        username,
-        password,
-        newRemoteData,
-        remoteData,
-      );
-      await saveLocalTombstones(filteredTombstones);
-    }
-    await setSyncStatus(`Last sync: ${formatSyncTime()}`);
-    return;
-  }
-
   const syncData = {
     localChanges,
     remoteChanges,
@@ -731,8 +724,6 @@ async function syncAllBookmarksOnce(
   const showConfirmation = async () => {
     await displayConfirmationPage(
       { localChanges, remoteChanges },
-      ACTIONS.SYNC,
-      localBookmarks,
       remoteData,
       {
         remoteState: currentRemoteState,
@@ -746,14 +737,17 @@ async function syncAllBookmarksOnce(
 
   if (fromBackgroundTimer) {
     pendingConfirmation = showConfirmation;
-    browser.notifications.create("bookmark-sync", {
-      type: "basic",
-      iconUrl: browser.runtime.getURL("icons/logo.svg"),
-      title: "Incoming Bookmark Changes",
-      message: "Open Sync Tab?",
-      priority: 2,
-    });
+    browser.notifications
+      .create("bookmark-sync", {
+        type: "basic",
+        iconUrl: browser.runtime.getURL("icons/logo.svg"),
+        title: "Incoming Bookmark Changes",
+        message: "Open Sync Tab?",
+        priority: 2,
+      })
+      .catch((error) => console.error("Could not show notification:", error));
   } else {
+    await dropPendingConfirmation();
     await showConfirmation();
   }
 }
@@ -835,8 +829,11 @@ async function handleSync(config) {
  *   here changed since `localVersion`. Checked before anything local is
  *   touched and again at the write; nothing is written to WebDAV then.
  * @throws {Error} with `failures` if Firefox refused some of the local
- *   changes. The others are applied; nothing is written to WebDAV and the
- *   baseline stays, so the next sync tries the refused ones again.
+ *   changes. The others are applied; nothing is written to WebDAV.
+ *
+ * Whenever the baseline cannot become what was written, it still records the
+ * changes made here that worked (baselineAfterApply): what was pulled from
+ * WebDAV is on both sides now. The refused changes are tried again next time.
  */
 async function applySync(
   config,
@@ -877,148 +874,142 @@ async function applySync(
   const failures = [];
   // The folders, read once for all the changes below
   const folders = createFolderIndex();
+  // The baseline these changes were computed from
+  const baseline = normalizeStoredState(
+    await getLastSyncedState(),
+    await getRootNameMap(),
+  );
+  let baselineSaved = false;
 
-  // Apply local changes (deletions and insertions). They go through
-  // ownBookmarks, so the listeners know these events are the sync's; a
-  // change the user makes meanwhile is still recorded and stops the write
-  // below.
-  if (localChanges) {
-    failures.push(
-      ...(await modifyLocalBookmarks(
-        localChanges.deletions || [],
-        localChanges.insertions || [],
-        localChanges.updates || [],
-        (path) => removeLocalTombstonesForPath(path, arraysEqual),
-        folders,
-      )),
-    );
-    failures.push(
-      ...(await applyLocalUpdates(localChanges.updates || [], folders)),
-    );
-  }
+  try {
+    // Apply local changes (deletions and insertions). They go through
+    // ownBookmarks, so the listeners know these events are the sync's; a
+    // change the user makes meanwhile is still recorded and stops the write
+    // below.
+    if (localChanges) {
+      failures.push(
+        ...(await modifyLocalBookmarks(
+          localChanges.deletions || [],
+          localChanges.insertions || [],
+          localChanges.updates || [],
+          folders,
+        )),
+      );
+    }
 
-  // Ensure items being pushed to remote also exist locally
-  // (they may have been cascade-deleted when parent folder was deleted)
-  if (remoteChanges?.insertions?.length > 0) {
-    for (const item of remoteChanges.insertions) {
+    // The user changed bookmarks meanwhile: stop before restoring or moving
+    // anything below, which could undo what they just did.
+    if (localChangedSince(localVersion)) {
+      throw createLocalChangedError();
+    }
+
+    // What is written to WebDAV is the local state, so everything pushed
+    // there has to exist here. Restore what the changes above took away (e.g.
+    // a removed folder it was in).
+    const before = await getLocalBookmarksSnapshot();
+    const present = new Set(before.map(bookmarkKey));
+    const missing = (remoteChanges?.insertions || []).filter(
+      (item) => !present.has(bookmarkKey(item)),
+    );
+    for (const item of missing) {
       try {
-        if (await ensureLocalBookmark(item, folders)) {
-          // Remove tombstones for this path (folder was recreated)
-          await removeLocalTombstonesForPath(item.path, arraysEqual);
-        }
+        await ensureLocalBookmark(item, folders);
       } catch (error) {
         console.error("Error restoring bookmark:", item, error);
         failures.push(applyFailure("add", item, error));
       }
     }
-  }
 
-  // The events kept the id map up to date; reading it again makes sure no
-  // mistake in it lasts.
-  await loadIdMap();
+    // Everything in the merged order
+    failures.push(...(await arrangeFolders(pendingNewState || [], folders)));
+    const finalBookmarks = await getLocalBookmarksSnapshot();
 
-  // The user changed bookmarks meanwhile: that may be why a change failed,
-  // and the next sync works from the new state anyway.
-  if (localChangedSince(localVersion)) {
-    throw createLocalChangedError();
-  }
+    // The events kept the id map up to date; reading it again makes sure no
+    // mistake in it lasts.
+    await loadIdMap();
 
-  // Writing the local state now would drop what Firefox refused from WebDAV
-  // without a tombstone. Keep WebDAV and the baseline as they are instead.
-  if (failures.length > 0) {
-    throw createApplyFailedError(failures);
-  }
-
-  // Get final local state
-  const finalBookmarks = await getLocalBookmarksSnapshot();
-
-  // Get tombstones from newState and existing remote
-  const newStateTombstones = getTombstones(pendingNewState || []);
-  const existingRemoteTombstones = getTombstones(remoteState || []);
-
-  // Merge tombstones: keep all existing remote tombstones + new ones from sync
-  const allTombstones = [...existingRemoteTombstones];
-  for (const newTomb of newStateTombstones) {
-    const exists = allTombstones.some((t) => bookmarksEqual(newTomb, t));
-    if (!exists) {
-      allTombstones.push(newTomb);
+    // A change the user made meanwhile comes first: it may be why something
+    // failed, and the next sync works from the new state anyway. Writing now
+    // would also push the change without its tombstone, which is recorded
+    // only after this sync.
+    if (localChangedSince(localVersion)) {
+      throw createLocalChangedError();
     }
-  }
 
-  // Filter out tombstones for items that now exist (revived)
-  const filteredTombstones = allTombstones.filter((tombstone) =>
-    shouldKeepTombstone(tombstone, finalBookmarks),
-  );
+    // Writing the local state now would drop what Firefox refused from WebDAV
+    // without a tombstone. Keep WebDAV as it is instead.
+    if (failures.length > 0) {
+      throw createApplyFailedError(failures);
+    }
 
-  // Create new remote data
-  let newRemoteData = [...finalBookmarks, ...filteredTombstones];
+    // Get tombstones from newState and existing remote
+    const newStateTombstones = getTombstones(pendingNewState || []);
+    const existingRemoteTombstones = getTombstones(remoteState || []);
 
-  // Ensure parent folders exist for items being pushed to remote
-  if (remoteChanges?.insertions?.length > 0) {
-    for (const item of remoteChanges.insertions) {
-      // Check each level of the path
-      for (let i = 1; i <= item.path.length; i++) {
-        const folderPath = item.path.slice(0, i);
-        const folderTitle = folderPath[folderPath.length - 1];
-        const parentPath = folderPath.slice(0, -1);
+    // Merge tombstones: keep all existing remote tombstones + new ones from sync
+    const allTombstones = [...existingRemoteTombstones];
+    for (const newTomb of newStateTombstones) {
+      const exists = allTombstones.some((t) => bookmarksEqual(newTomb, t));
+      if (!exists) {
+        allTombstones.push(newTomb);
+      }
+    }
 
-        // Check if folder exists in newRemoteData
-        const folderExists = newRemoteData.some(
-          (bm) =>
-            !bm.url &&
-            !bm.deleted &&
-            bm.title === folderTitle &&
-            arraysEqual(bm.path, parentPath),
+    // Filter out tombstones for items that now exist (revived)
+    const filteredTombstones = allTombstones.filter((tombstone) =>
+      shouldKeepTombstone(tombstone, finalBookmarks),
+    );
+
+    // Update remote, unless another machine wrote meanwhile (throws)
+    const newRemoteData = [...finalBookmarks, ...filteredTombstones];
+    await updateWebDAVIfUnchanged(
+      config.url,
+      config.username,
+      config.password,
+      newRemoteData,
+      remoteBookmarks,
+    );
+
+    // Save tombstones locally. Changes recorded after this sync add theirs.
+    await saveLocalTombstones(filteredTombstones);
+
+    // A change during the write: the written state may hold it without its
+    // tombstone, so it must stay a local change for the next sync. Only what
+    // this sync changed here goes into the baseline (below).
+    if (localChangedSince(localVersion)) {
+      return;
+    }
+
+    await saveLastSyncedState(finalBookmarks);
+    baselineSaved = true;
+  } finally {
+    if (!baselineSaved && hasChanges(localChanges)) {
+      try {
+        const snapshot = await getLocalBookmarksSnapshot();
+        const recorded = baselineAfterApply(
+          baseline,
+          localChanges,
+          snapshot,
+          failures,
         );
-
-        if (!folderExists) {
-          // Add folder to newRemoteData
-          newRemoteData.push({
-            title: folderTitle,
-            path: parentPath,
-            index: 0,
-          });
-          // Remove tombstone for this folder if present
-          newRemoteData = newRemoteData.filter(
-            (bm) =>
-              !(
-                bm.deleted &&
-                bm.title === folderTitle &&
-                arraysEqual(bm.path, parentPath)
-              ),
-          );
+        if (JSON.stringify(recorded) !== JSON.stringify(baseline)) {
+          await saveLastSyncedState(recorded);
         }
+      } catch (error) {
+        console.error("Could not record the applied changes:", error);
       }
     }
   }
+}
 
-  // Update remote, unless the user changed bookmarks or another machine wrote
-  // while the local changes were being applied (throws). A user change would
-  // be in finalBookmarks without its tombstone, which is recorded only after
-  // this sync. Local is then ahead of the baseline; the next 3-way merge
-  // picks that up like any other local change.
-  if (localChangedSince(localVersion)) {
-    throw createLocalChangedError();
-  }
-  await updateWebDAVIfUnchanged(
-    config.url,
-    config.username,
-    config.password,
-    newRemoteData,
-    remoteBookmarks,
+/** Does `changes` (localChanges or remoteChanges) hold anything? */
+function hasChanges(changes) {
+  return Boolean(
+    changes &&
+      ((changes.insertions || []).length > 0 ||
+        (changes.deletions || []).length > 0 ||
+        (changes.updates || []).length > 0),
   );
-
-  // Save tombstones locally. Changes recorded after this sync add theirs.
-  await saveLocalTombstones(filteredTombstones);
-
-  // A change during the write: keep the old baseline, so the next sync sees
-  // the change as a local one and pushes its tombstone.
-  if (localChangedSince(localVersion)) {
-    return;
-  }
-
-  // Save lastSyncedState
-  await saveLastSyncedState(finalBookmarks);
 }
 
 /**
@@ -1141,15 +1132,30 @@ function queueBookmarkEvent(type) {
   };
 }
 
+/**
+ * Sync with the current settings, in the shared queue. For timers: never
+ * rejects.
+ */
+async function queueSync(fromBackgroundTimer) {
+  try {
+    const config = await loadConfig();
+    await runExclusive(() =>
+      syncAllBookmarks(
+        config.url,
+        config.username,
+        config.password,
+        fromBackgroundTimer,
+      ),
+    );
+  } catch (error) {
+    console.error("Sync failed:", error);
+  }
+}
+
 /** Sync a second after the last bookmark change. */
 function debounceBookmarkSync() {
   clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(async () => {
-    const config = await loadConfig();
-    await runExclusive(() =>
-      syncAllBookmarks(config.url, config.username, config.password, false),
-    );
-  }, 1000);
+  debounceTimer = setTimeout(() => queueSync(false), 1000);
 }
 
 //************************** TIMER **************************
@@ -1161,15 +1167,7 @@ function debounceBookmarkSync() {
 async function startTimerSync() {
   const { checkInterval } = await loadConfig();
   clearInterval(timerSync);
-  timerSync = setInterval(
-    async () => {
-      const cfg = await loadConfig();
-      await runExclusive(() =>
-        syncAllBookmarks(cfg.url, cfg.username, cfg.password, true),
-      );
-    },
-    checkInterval * 60 * 1000,
-  );
+  timerSync = setInterval(() => queueSync(true), checkInterval * 60 * 1000);
 }
 
 async function handleClearTombstones(config, maxAgeDays) {
@@ -1201,61 +1199,21 @@ async function handleClearTombstones(config, maxAgeDays) {
       );
     }
 
-    // 2. Clear from baseline
-    let clearedBaseline = 0;
-    const baseline = await getLastSyncedState();
-    if (baseline && baseline.length > 0) {
-      const baselineBookmarks = getActive(baseline);
-      const baselineTombstones = getTombstones(baseline);
-      const remainingBaseline = baselineTombstones.filter(
-        (t) => !shouldClear(t),
-      );
-      clearedBaseline = baselineTombstones.length - remainingBaseline.length;
-      await saveLastSyncedState([...baselineBookmarks, ...remainingBaseline]);
-    }
-
-    // 3. Clear from local
+    // 2. Clear from local (the baseline holds no tombstones)
     let clearedLocal = 0;
     const localTombstones = await getLocalTombstones();
     const remainingLocal = localTombstones.filter((t) => !shouldClear(t));
     clearedLocal = localTombstones.length - remainingLocal.length;
     await saveLocalTombstones(remainingLocal);
 
-    return { success: true, clearedRemote, clearedBaseline, clearedLocal };
+    return { success: true, clearedRemote, clearedLocal };
   } catch (error) {
     console.error("Error clearing tombstones:", error);
     return { success: false, error: error.message };
   }
 }
 
-// ============================================
-// EXPORTS (for testing)
-// ============================================
-
-if (typeof module !== "undefined" && module.exports) {
-  module.exports = {
-    shouldKeepTombstone,
-    buildMasterRemoteState,
-    needsConfirmation,
-    runExclusive,
-    createTombstonesForFolderContents,
-    removeDuplicateBookmarks,
-    loadIdMap,
-    queueBookmarkEvent,
-    displayConfirmationPage,
-    closeConfirmationWindow,
-    syncAllBookmarks,
-    resyncAfterChange,
-    handleSync,
-    applySync,
-    handleForcePushLocal,
-    handleClearTombstones,
-    formatSyncTime,
-    ACTIONS,
-  };
-}
-
-//*** BROWSER RUNTIME (skipped during testing) ***
+//*** BROWSER RUNTIME: listeners and startup. Also runs when the tests load this file, against the stubs of test/setup.js. ***
 if (typeof module === "undefined") {
   browser.bookmarks.onCreated.addListener(queueBookmarkEvent("created"));
   browser.bookmarks.onChanged.addListener(queueBookmarkEvent("changed"));
@@ -1294,6 +1252,7 @@ if (typeof module === "undefined") {
         confirmationTabId = sender.tab.id;
       }
       confirmationData = null;
+      await dropPendingConfirmation();
       await closeConfirmationWindow();
     },
   };
@@ -1325,35 +1284,14 @@ if (typeof module === "undefined") {
           return await handleForcePushLocal(config);
         } else if (message.command === "clearRemoteTombstones") {
           return await handleClearTombstones(config, message.maxAgeDays);
-        } else if (message.command === "initializeFromRemote") {
-          if (config.url) {
-            const remoteData = await fetchWebDAV(
-              config.url,
-              config.username,
-              config.password,
-            );
-            if (remoteData) {
-              await saveLastSyncedState(
-                normalizeStoredState(
-                  getActive(remoteData),
-                  await getRootNameMap(),
-                ),
-              );
-              return { success: true };
-            }
-          }
-          return { success: false };
         }
         return undefined;
       });
-      if (result !== undefined) {
-        return result;
-      }
+      return result;
     } catch (error) {
       console.error("Error in message handler:", error);
       return { success: false, error: error.message };
     }
-    return true;
   });
 
   //************************** INITIALIZATION **************************
@@ -1364,8 +1302,25 @@ if (typeof module === "undefined") {
 
       await runExclusive(async () => {
         await loadIdMap();
-        // Earlier versions kept the id map in storage
-        await browser.storage.local.remove("bookmarkIdMap");
+        // Earlier versions kept the id map and the confirmation data in
+        // storage
+        await browser.storage.local.remove([
+          "bookmarkIdMap",
+          "localChanges",
+          "remoteChanges",
+          "action",
+          "localBookmarks",
+          "remoteBookmarks",
+          "conflicts",
+          "lastSyncTimestamp",
+        ]);
+
+        // Copies from before would undo other machines' changes
+        try {
+          await removeAllDuplicates();
+        } catch (error) {
+          console.error("Could not merge copies of bookmarks:", error);
+        }
 
         // On first run, initialize lastSyncedState from current local bookmarks
         // This ensures local state is preserved until user confirms sync changes
@@ -1385,10 +1340,13 @@ if (typeof module === "undefined") {
           true,
         );
       });
-
-      await startTimerSync();
     } catch (error) {
       await setSyncStatus(String(error), { failed: true });
+    } finally {
+      // Sync periodically even if the first sync could not run
+      await startTimerSync().catch((error) =>
+        console.error("Could not start the periodic sync:", error),
+      );
     }
   })();
 } // end browser runtime guard
@@ -1399,8 +1357,8 @@ if (typeof module === "undefined") {
   buildMasterRemoteState,
   needsConfirmation,
   runExclusive,
-  createTombstonesForFolderContents,
   removeDuplicateBookmarks,
+  removeAllDuplicates,
   loadIdMap,
   queueBookmarkEvent,
   displayConfirmationPage,
