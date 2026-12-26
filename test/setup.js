@@ -9,7 +9,6 @@ global.browser = {
     getTree: sinon.stub(),
     getChildren: sinon.stub(),
     getSubTree: sinon.stub(),
-    search: sinon.stub(),
     remove: sinon.stub(),
     create: sinon.stub(),
     move: sinon.stub(),

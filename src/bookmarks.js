@@ -88,26 +88,39 @@ async function ownChange(expected, change) {
   }
 }
 
-/** The bookmarks API for changes the sync makes (see takeOwnEvent). */
+/**
+ * The bookmarks API for changes the sync makes (see takeOwnEvent). Each
+ * change is in the id map once the call returns: the event usually put it
+ * there already, and the lookups of the next change depend on it.
+ */
 const ownBookmarks = {
-  create: (props) =>
-    ownChange(
-      [
-        {
-          type: "created",
-          parentId: props.parentId,
-          title: props.title || "",
-          url: normalizeUrl(props.url),
-        },
-      ],
-      () => browser.bookmarks.create(props),
-    ),
-  move: (id, destination) =>
-    ownChange([{ type: "moved", id }], () =>
+  async create(props) {
+    const expected = {
+      type: "created",
+      parentId: props.parentId,
+      title: props.title || "",
+      url: normalizeUrl(props.url),
+    };
+    const node = await ownChange([expected], () => browser.bookmarks.create(props));
+    if (node && !idMap[node.id]) {
+      updateIdMap(idMap, "created", node.id, { ...props, ...node });
+    }
+    return node;
+  },
+  async move(id, destination) {
+    const node = await ownChange([{ type: "moved", id }], () =>
       browser.bookmarks.move(id, destination),
-    ),
-  remove: (id) =>
-    ownChange([{ type: "removed", id }], () => browser.bookmarks.remove(id)),
+    );
+    const entry = idMap[id];
+    if (entry && destination.parentId && entry.parentId !== destination.parentId) {
+      updateIdMap(idMap, "moved", id, destination);
+    }
+    return node;
+  },
+  async remove(id) {
+    await ownChange([{ type: "removed", id }], () => browser.bookmarks.remove(id));
+    if (idMap[id]) updateIdMap(idMap, "removed", id, {});
+  },
 };
 
 // ============================================
@@ -255,6 +268,36 @@ function refreshPathsInside(map, id) {
   }
 }
 
+// Per id map: its ids by title and url, so that lookups need not go through
+// every bookmark. Built on the first lookup and kept up to date by
+// updateIdMap. A move leaves it as it is; lookups check the path.
+const nameIndexes = new WeakMap();
+
+function nameKey(title, url) {
+  return JSON.stringify([title, url || ""]);
+}
+
+/** The ids in `map` with this title and url ("" for folders). */
+function idsNamed(map, title, url) {
+  if (!nameIndexes.has(map)) {
+    nameIndexes.set(map, new Map());
+    for (const id in map) indexEntry(map, map[id]);
+  }
+  return nameIndexes.get(map).get(nameKey(title, url)) || [];
+}
+
+function indexEntry(map, entry) {
+  const index = nameIndexes.get(map);
+  if (!index) return;
+  const key = nameKey(entry.title, entry.url);
+  if (!index.has(key)) index.set(key, new Set());
+  index.get(key).add(entry.id);
+}
+
+function unindexEntry(map, entry) {
+  nameIndexes.get(map)?.get(nameKey(entry.title, entry.url))?.delete(entry.id);
+}
+
 function syncedCopy(entry, index = entry.index) {
   return { title: entry.title, url: entry.url, path: entry.path, index };
 }
@@ -318,6 +361,7 @@ function updateIdMap(map, type, id, info) {
   const entry = map[id];
   switch (type) {
     case "created":
+      if (entry) unindexEntry(map, entry);
       map[id] = {
         id,
         title: info.title || "",
@@ -327,9 +371,11 @@ function updateIdMap(map, type, id, info) {
         parentId: info.parentId,
         path: idMapChildPath(map[info.parentId]),
       };
+      indexEntry(map, map[id]);
       break;
     case "changed":
       if (!entry) break;
+      unindexEntry(map, entry);
       if (info.url !== undefined) entry.url = info.url;
       if (
         info.title !== undefined &&
@@ -339,6 +385,7 @@ function updateIdMap(map, type, id, info) {
         entry.title = info.title;
         if (!entry.url) refreshPathsInside(map, id);
       }
+      indexEntry(map, entry);
       break;
     case "moved":
       if (!entry) break;
@@ -348,14 +395,106 @@ function updateIdMap(map, type, id, info) {
       if (!entry.url) refreshPathsInside(map, id);
       break;
     case "removed":
-      if (entry && !entry.url) {
-        for (const descendant of idMapDescendants(map, id)) {
-          delete map[descendant];
-        }
+      if (!entry) break;
+      for (const gone of [id, ...(entry.url ? [] : idMapDescendants(map, id))]) {
+        unindexEntry(map, map[gone]);
+        delete map[gone];
       }
-      delete map[id];
       break;
   }
+}
+
+// Every bookmark of this browser by id. Read at startup, at the start of
+// each step of a sync and after it (loadIdMap), and kept up to date by every
+// event, the sync's own included (recordBookmarkEvent).
+let idMap = {};
+// Events that arrive while the map is being read, to apply them again to
+// the new map; null when no read is running
+let eventsWhileLoading = null;
+
+/**
+ * Read the id map from the bookmarks. Events that arrive meanwhile may or
+ * may not be in what is read; each sets a final state (a title, a place,
+ * gone), so applying them again to the new map is harmless.
+ * @returns {Promise<Array>} the tree it was read from (getTree)
+ */
+async function loadIdMap() {
+  eventsWhileLoading = [];
+  try {
+    const tree = await browser.bookmarks.getTree();
+    const map = buildIdMap(tree);
+    for (const [type, id, info] of eventsWhileLoading) {
+      updateIdMap(map, type, id, info);
+    }
+    idMap = map;
+    return tree;
+  } finally {
+    eventsWhileLoading = null;
+  }
+}
+
+/**
+ * Bring the id map up to date with a bookmark event, when it arrives and
+ * before anything else can change the map or the bookmarks.
+ * @param {string} type - "created", "changed", "moved" or "removed"
+ * @returns {Array|null} null for a change of the sync's own (takeOwnEvent);
+ *   for one of the user's, what it takes away from the sync
+ *   (entriesRemovedBy)
+ */
+function recordBookmarkEvent(type, id, info) {
+  const own = takeOwnEvent(type, id, info);
+  const removed = own ? null : entriesRemovedBy(idMap, type, id, info);
+  updateIdMap(idMap, type, id, info);
+  if (eventsWhileLoading) eventsWhileLoading.push([type, id, info]);
+  return removed;
+}
+
+/**
+ * The id of the folder at sync path `path` (the tree root for []), or null.
+ * A bookmark is never taken for a folder, nor is anything inside a folder
+ * without a name; of two folders with the same name, the first found.
+ */
+function folderIdAt(path) {
+  if (path.length === 0) {
+    for (const id in idMap) {
+      if (idMap[id].parentId === undefined) return id;
+    }
+    return null;
+  }
+  const parentPath = path.slice(0, -1);
+  for (const id of idsNamed(idMap, path[path.length - 1], "")) {
+    const entry = idMap[id];
+    if (entry.path !== null && arraysEqual(entry.path, parentPath)) return id;
+  }
+  return null;
+}
+
+/**
+ * The ids of the bookmarks with this url and title at sync path `path`: more
+ * than one if there are copies.
+ */
+function bookmarkIdsAt(url, title, path) {
+  if (!url) return [];
+  return [...idsNamed(idMap, title, url)].filter(
+    (id) => idMap[id].path !== null && arraysEqual(idMap[id].path, path),
+  );
+}
+
+/**
+ * The id of the folder at `path`, creating missing folders below the root
+ * folder it starts with.
+ * @throws {Error} if `path` does not start with a root folder
+ */
+async function ensureFolder(path) {
+  const found = folderIdAt(path);
+  if (found) return found;
+  if (path.length <= 1) throw unknownRootError(path[0]);
+  const parentId = await ensureFolder(path.slice(0, -1));
+  const folder = await ownBookmarks.create({
+    parentId,
+    title: path[path.length - 1],
+  });
+  return folder.id;
 }
 
 // ============================================
@@ -378,32 +517,6 @@ async function getRootNameMap() {
     }
   }
   return map;
-}
-
-/**
- * The sync path of a folder: the names from the top down to and including
- * the folder `parentId`.
- * @returns {Promise<Array|null>} null if it is inside a folder without a
- *   name (not synced)
- */
-async function getBookmarkPath(parentId) {
-  const path = [];
-  let currentId = parentId;
-  while (currentId) {
-    try {
-      const [node] = await browser.bookmarks.get(currentId);
-      const title = syncTitle(node);
-      if (title) {
-        path.unshift(title);
-      } else if (node.parentId) {
-        return null;
-      }
-      currentId = node.parentId;
-    } catch (e) {
-      break;
-    }
-  }
-  return path;
 }
 
 /**
@@ -463,44 +576,6 @@ async function getLocalBookmarksSnapshot() {
 }
 
 /**
- * The ids of the bookmarks with this url and title at `pathArray`: more than
- * one if there are copies.
- * @returns {Promise<Array<string>>}
- */
-async function locateBookmarkIds(url, title, pathArray) {
-  if (!url) return [];
-  // A full-text search could only add results with another url, which the
-  // check below drops anyway
-  let searchResults;
-  try {
-    searchResults = await browser.bookmarks.search({ url });
-  } catch (error) {
-    // Firefox refuses to search by some urls: by title then
-    console.error("Error searching by URL:", error);
-    if (!title) return [];
-    searchResults = await browser.bookmarks.search({ title });
-  }
-
-  const ids = [];
-  for (const bookmark of searchResults) {
-    if (bookmark.title === title && bookmark.url === url) {
-      // null: inside a folder without a name, which the sync does not see
-      const currentPath = await getBookmarkPath(bookmark.parentId);
-      if (currentPath && arraysEqual(currentPath, pathArray)) {
-        ids.push(bookmark.id);
-      }
-    }
-  }
-  return ids;
-}
-
-/** The id of the bookmark with this url and title at `pathArray`, or null. */
-async function locateBookmarkId(url, title, pathArray) {
-  const [id] = await locateBookmarkIds(url, title, pathArray);
-  return id || null;
-}
-
-/**
  * The error for a path that starts with a folder this browser does not have
  * at the top level. Usually a file from a machine whose Firefox runs in
  * another language and whose copy of this extension is older.
@@ -510,84 +585,6 @@ function unknownRootError(name) {
     `"${name}" is not a top-level bookmark folder in this browser ` +
       "(a machine with Firefox in another language may still run an older version of this extension)",
   );
-}
-
-/**
- * The folders of this browser by sync path, read with one getTree for a
- * whole batch of changes (on first use) and kept up to date with the
- * batch's own folder changes. A bookmark is never taken for a folder, and
- * folders without a name are left out.
- */
-function createFolderIndex() {
-  let rootId = null;
-  let folders = null;
-  let loading = null;
-  const keyOf = (path) => JSON.stringify(path);
-
-  async function read() {
-    const [root] = await browser.bookmarks.getTree();
-    const found = new Map();
-    const walk = (nodes, path) => {
-      for (const node of nodes || []) {
-        const title = syncTitle(node);
-        if (node.url || title === "") continue;
-        const folderPath = [...path, title];
-        // Two folders with the same name: the first one in tree order
-        if (!found.has(keyOf(folderPath))) found.set(keyOf(folderPath), node.id);
-        walk(node.children, folderPath);
-      }
-    };
-    walk(root.children, []);
-    rootId = root.id;
-    folders = found;
-  }
-
-  async function ready() {
-    if (!loading) loading = read();
-    await loading;
-  }
-
-  const index = {
-    /** The id of the folder at `path` (the tree root for []), or null. */
-    async find(path) {
-      await ready();
-      if (!path || path.length === 0) return rootId;
-      return folders.get(keyOf(path)) || null;
-    },
-
-    /**
-     * The id of the folder at `path`, creating missing folders below the
-     * root folder it starts with.
-     * @throws {Error} if `path` does not start with a root folder
-     */
-    async ensure(path) {
-      const found = await index.find(path);
-      if (found) return found;
-      if (path.length === 1) throw unknownRootError(path[0]);
-      const parentId = await index.ensure(path.slice(0, -1));
-      const folder = await ownBookmarks.create({
-        parentId,
-        title: path[path.length - 1],
-      });
-      folders.set(keyOf(path), folder.id);
-      return folder.id;
-    },
-
-    /** Note a folder created at `path`. */
-    async add(path, id) {
-      await ready();
-      if (!folders.has(keyOf(path))) folders.set(keyOf(path), id);
-    },
-
-    /** Drop the folder at `path` and everything inside it (removed). */
-    async forget(path) {
-      await ready();
-      for (const key of [...folders.keys()]) {
-        if (pathStartsWith(JSON.parse(key), path)) folders.delete(key);
-      }
-    },
-  };
-  return index;
 }
 
 // ============================================
@@ -612,33 +609,30 @@ function applyFailure(action, bookmark, error) {
 /**
  * Create `item` (a bookmark or folder of a sync state) at its path unless it
  * is already there.
- * @param {Object} folders - createFolderIndex()
  * @returns {Promise<boolean>} true if it was created
  * @throws {Error} if Firefox refuses it or its path does not start with a
  *   root folder
  */
-async function ensureLocalBookmark(item, folders) {
+async function ensureLocalBookmark(item) {
   if (!item.url) {
     // The tree root
     if (item.path.length === 0 && item.title === "") return false;
-    const folderPath = [...item.path, item.title];
-    if (await folders.find(folderPath)) return false;
+    if (folderIdAt([...item.path, item.title])) return false;
     // Nothing can be created at the top level; the root folders exist
     if (item.path.length === 0) throw unknownRootError(item.title);
-    const parentId = await folders.ensure(item.path);
-    const folder = await ownBookmarks.create({
+    const parentId = await ensureFolder(item.path);
+    await ownBookmarks.create({
       parentId,
       title: item.title,
       ...atIndex(await firefoxIndex(parentId, item.index)),
     });
-    await folders.add(folderPath, folder.id);
     return true;
   }
 
-  if (await locateBookmarkId(item.url, item.title, item.path)) {
+  if (bookmarkIdsAt(item.url, item.title, item.path).length > 0) {
     return false;
   }
-  const parentId = await folders.ensure(item.path);
+  const parentId = await ensureFolder(item.path);
   await ownBookmarks.create({
     parentId,
     title: item.title,
@@ -687,21 +681,17 @@ function pairMoves(deletions, insertions) {
 
 /**
  * Move a bookmark from `move.from` to `move.to` (path and index).
- * @param {string|null} knownId - Id if the bookmark was already located
- * @param {Object} folders - createFolderIndex()
+ * @param {string|undefined} knownId - Id if the bookmark was already moved
+ *   out of a folder that is deleted
  * @returns {Promise<boolean>} false if the bookmark could not be found
  */
-async function moveBookmark(move, knownId, folders) {
-  const id =
-    knownId ||
-    (await locateBookmarkId(
-      move.from.url,
-      move.from.title,
-      move.from.path,
-    ));
+async function moveBookmark(move, knownId) {
+  const [id] = knownId
+    ? [knownId]
+    : bookmarkIdsAt(move.from.url, move.from.title, move.from.path);
   if (!id) return false;
 
-  const parentId = await folders.ensure(move.to.path);
+  const parentId = await ensureFolder(move.to.path);
   const index = await firefoxIndex(parentId, move.to.index, id);
   if (index !== null) {
     await ownBookmarks.move(id, { parentId, ...atIndex(index) });
@@ -717,13 +707,11 @@ async function moveBookmark(move, knownId, folders) {
  * Each change is applied on its own: one that fails (Firefox refuses it, its
  * folder cannot be found) is recorded and the others still run. A bookmark
  * that is already where the sync wants it (deleted, or present) is not a
- * failure.
+ * failure. Bookmarks and folders are found through the id map, read first.
  *
  * @param {Array} delBookmarks - Bookmarks to delete
  * @param {Array} insBookmarks - Bookmarks to insert
  * @param {Object} [options]
- * @param {Object} [options.folders] - createFolderIndex(), to share it with
- *   other steps
  * @param {Function} [options.interrupted] - True once the user changed
  *   bookmarks: stop, so that nothing undoes their change
  * @param {Object} [options.done] - Filled with the changes that were made, or
@@ -734,12 +722,9 @@ async function moveBookmark(move, knownId, folders) {
 async function modifyLocalBookmarks(
   delBookmarks,
   insBookmarks,
-  {
-    folders = createFolderIndex(),
-    interrupted = () => false,
-    done = { deletions: [], insertions: [] },
-  } = {},
+  { interrupted = () => false, done = { deletions: [], insertions: [] } } = {},
 ) {
+  await loadIdMap();
   const failures = [];
   const made = (deletion, insertion) => {
     if (deletion) done.deletions.push(deletion);
@@ -763,13 +748,9 @@ async function modifyLocalBookmarks(
     );
     if (!leavesDeletedFolder) continue;
     try {
-      const id = await locateBookmarkId(
-        move.from.url,
-        move.from.title,
-        move.from.path,
-      );
+      const [id] = bookmarkIdsAt(move.from.url, move.from.title, move.from.path);
       if (id) {
-        const parentId = await folders.ensure(move.to.path);
+        const parentId = await ensureFolder(move.to.path);
         await ownBookmarks.move(id, { parentId });
         evacuatedIds.set(move, id);
         made(move.from, move.to);
@@ -804,8 +785,7 @@ async function modifyLocalBookmarks(
       }
 
       if (isFolder) {
-        const folderPath = [...delBookmark.path, delBookmark.title];
-        const id = await folders.find(folderPath);
+        const id = folderIdAt([...delBookmark.path, delBookmark.title]);
         if (!id) {
           // Already gone
           made(delBookmark);
@@ -819,19 +799,13 @@ async function modifyLocalBookmarks(
           continue;
         }
         await removeEmptyFolder(id);
-        await folders.forget(folderPath);
         made(delBookmark);
         continue;
       }
 
-      // Copies are one bookmark to the sync: remove them all
-      const ids = await locateBookmarkIds(
-        delBookmark.url,
-        delBookmark.title,
-        delBookmark.path,
-      );
-      // None: already gone
-      for (const id of ids) {
+      // Copies are one bookmark to the sync: remove them all. None: already
+      // gone.
+      for (const id of bookmarkIdsAt(delBookmark.url, delBookmark.title, delBookmark.path)) {
         await ownBookmarks.remove(id);
       }
       made(delBookmark);
@@ -854,8 +828,8 @@ async function modifyLocalBookmarks(
     try {
       // A move whose bookmark is gone (e.g. its folder was removed) is
       // created at the target instead
-      if (!move || !(await moveBookmark(move, evacuatedIds.get(move), folders))) {
-        await ensureLocalBookmark(insBookmark, folders);
+      if (!move || !(await moveBookmark(move, evacuatedIds.get(move)))) {
+        await ensureLocalBookmark(insBookmark);
       }
       made(move?.from, insBookmark);
     } catch (error) {
@@ -899,11 +873,10 @@ async function removeEmptyFolder(id) {
  * after the others.
  *
  * @param {Array} target - The merged state (active entries and tombstones)
- * @param {Object} folders - createFolderIndex()
  * @param {Function} [interrupted] - See modifyLocalBookmarks
  * @returns {Promise<Array>} the moves that failed (see applyFailure)
  */
-async function arrangeFolders(target, folders, interrupted = () => false) {
+async function arrangeFolders(target, interrupted = () => false) {
   const failures = [];
   const keyOf = (entry) => JSON.stringify([entry.title, entry.url || ""]);
   const byPath = (entries) => {
@@ -916,7 +889,8 @@ async function arrangeFolders(target, folders, interrupted = () => false) {
     }
     return groups;
   };
-  const here = byPath(await getLocalBookmarksSnapshot());
+  // The bookmarks, and the id map the folders are found in, as they are now
+  const here = byPath(retrieveLocalBookmarks(await loadIdMap()));
 
   for (const [pathKey, wanted] of byPath(target)) {
     const current = (here.get(pathKey) || [])
@@ -930,7 +904,7 @@ async function arrangeFolders(target, folders, interrupted = () => false) {
     const inOrder = new Set(order);
     if (arraysEqual(order, current.filter((key) => inOrder.has(key)))) continue;
 
-    const folderId = await folders.find(JSON.parse(pathKey));
+    const folderId = folderIdAt(JSON.parse(pathKey));
     if (!folderId) continue;
     // One position after another: what is before position k is in place
     for (let k = 0; k < order.length; k++) {
@@ -972,12 +946,13 @@ async function arrangeFolders(target, folders, interrupted = () => false) {
   entriesRemovedBy,
   updateIdMap,
   getRootNameMap,
-  getBookmarkPath,
   retrieveLocalBookmarks,
   getLocalBookmarksSnapshot,
-  locateBookmarkId,
-  locateBookmarkIds,
-  createFolderIndex,
+  loadIdMap,
+  recordBookmarkEvent,
+  folderIdAt,
+  bookmarkIdsAt,
+  ensureFolder,
   ensureLocalBookmark,
   pairMoves,
   applyFailure,

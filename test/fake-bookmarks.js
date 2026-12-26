@@ -92,23 +92,6 @@ export function fakeBookmarks(content = {}) {
       nodeOf(id).children.map((child) => view(nodes.get(child), false)),
     get: async (ids) =>
       [].concat(ids).map((id) => view(nodeOf(id), false)),
-    search: async (query) => {
-      const all = [...nodes.values()].filter(
-        (n) => n.parentId && n.parentId !== "root________" && n.type !== "separator",
-      );
-      let found;
-      if (typeof query === "string" || query.query !== undefined) {
-        const text = typeof query === "string" ? query : query.query;
-        found = all.filter((n) => (n.url || "").includes(text) || n.title.includes(text));
-      } else {
-        found = all.filter(
-          (n) =>
-            (query.url === undefined || n.url === query.url) &&
-            (query.title === undefined || n.title === query.title),
-        );
-      }
-      return found.map((n) => view(n, false));
-    },
     create: async (props) => {
       refuse("create", [props]);
       const parent = nodeOf(props.parentId);

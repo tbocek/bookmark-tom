@@ -48,10 +48,8 @@ global.loadConfig = webdavMod.loadConfig;
 // Load bookmarks.js and make functions global
 const bookmarksMod = loadModule("src/bookmarks.js");
 global.getRootNameMap = bookmarksMod.getRootNameMap;
-global.getBookmarkPath = bookmarksMod.getBookmarkPath;
 global.retrieveLocalBookmarks = bookmarksMod.retrieveLocalBookmarks;
 global.getLocalBookmarksSnapshot = bookmarksMod.getLocalBookmarksSnapshot;
-global.locateBookmarkId = bookmarksMod.locateBookmarkId;
 global.takeOwnEvent = bookmarksMod.takeOwnEvent;
 global.ownBookmarks = bookmarksMod.ownBookmarks;
 global.isSeparator = bookmarksMod.isSeparator;
@@ -59,13 +57,13 @@ global.firefoxIndex = bookmarksMod.firefoxIndex;
 global.buildIdMap = bookmarksMod.buildIdMap;
 global.entriesRemovedBy = bookmarksMod.entriesRemovedBy;
 global.updateIdMap = bookmarksMod.updateIdMap;
-global.createFolderIndex = bookmarksMod.createFolderIndex;
 global.ensureLocalBookmark = bookmarksMod.ensureLocalBookmark;
 global.modifyLocalBookmarks = bookmarksMod.modifyLocalBookmarks;
 global.applyFailure = bookmarksMod.applyFailure;
 global.arrangeFolders = bookmarksMod.arrangeFolders;
+global.loadIdMap = bookmarksMod.loadIdMap;
+global.recordBookmarkEvent = bookmarksMod.recordBookmarkEvent;
 global.childKey = bookmarksMod.childKey;
-global.locateBookmarkIds = bookmarksMod.locateBookmarkIds;
 
 // Now load background.js
 const bgMod = loadModule("src/background.js");
@@ -79,7 +77,6 @@ const {
   handleSync,
   applySync,
   syncAllBookmarks,
-  loadIdMap,
   queueBookmarkEvent,
   displayConfirmationPage,
   closeConfirmationWindow,
@@ -95,7 +92,6 @@ describe("Background Module", () => {
     browser.bookmarks.get.reset();
     browser.bookmarks.getTree.reset();
     browser.bookmarks.getChildren.reset();
-    browser.bookmarks.search.reset();
     browser.bookmarks.create.reset();
     browser.bookmarks.remove.reset();
     browser.bookmarks.move.reset();
@@ -449,7 +445,7 @@ describe("Background Module", () => {
         ]);
       browser.bookmarks.getChildren.withArgs("f1").resolves([]); // for recursive check
 
-      // getBookmarkPath for dup folder
+      // The folder the change was about
       browser.bookmarks.get
         .withArgs("f2")
         .resolves([{ id: "f2", title: "Folder", parentId: "toolbar" }]);
@@ -853,7 +849,6 @@ describe("Background Module", () => {
       browser.storage.local.remove.resolves();
 
       browser.bookmarks.getTree.resolves(tree);
-      browser.bookmarks.search.resolves([]);
       browser.storage.local.get.resolves({
         lastSyncedState: snapshot,
         tombstones: [],
@@ -877,7 +872,6 @@ describe("Background Module", () => {
 
       await handleSync(config);
 
-      expect(browser.bookmarks.search.called, "no local lookups").to.be.false;
       expect(browser.bookmarks.create.called, "no local inserts").to.be.false;
       expect(putCalls(), "nothing written to WebDAV").to.be.empty;
       expect(messages().some((m) => m.includes("WebDAV changed"))).to.be.true;
@@ -1072,7 +1066,6 @@ describe("Background Module", () => {
       browser.storage.local.remove.resolves();
       browser.storage.sync.get.resolves(confirmMode ? { confirmMode } : {});
       browser.bookmarks.getTree.resolves(tree);
-      browser.bookmarks.search.resolves([]);
       browser.storage.local.get.resolves({ lastSyncedState: baseline, tombstones: [] });
       serve(remote);
     }
@@ -1092,7 +1085,6 @@ describe("Background Module", () => {
       const pushed = JSON.parse(putCalls()[0].args[1].body);
       expect(pushed.map((b) => b.title)).to.include("Y");
       expect(messages().some((m) => m.includes("applied automatically"))).to.be.true;
-      expect(browser.bookmarks.search.called, "pushed bookmarks that are here are not searched one by one").to.be.false;
     });
 
     it("without a baseline (storage cleared) it merges with WebDAV instead of overwriting it", async () => {
@@ -1449,7 +1441,6 @@ describe("Background Module", () => {
       browser.tabs.remove.resolves();
       browser.storage.local.remove.resolves();
       browser.storage.sync.get.resolves({});
-      browser.bookmarks.search.resolves([]);
       browser.storage.local.get.resolves({ lastSyncedState: base, tombstones: [] });
     });
 
@@ -1744,7 +1735,6 @@ describe("Background Module", () => {
       browser.bookmarks.getTree.resolves([
         { id: "root", title: "", children: [{ id: "tb", title: "Toolbar", index: 0, children: [] }] },
       ]);
-      browser.bookmarks.search.resolves([]);
       browser.storage.local.get.resolves({ tombstones: [v] });
       // Another machine writes between the first check and the write
       let gets = 0;
@@ -1829,7 +1819,6 @@ describe("Background Module", () => {
       browser.bookmarks.getTree.resolves([
         { id: "root", title: "", children: [{ id: "tb", title: "Toolbar", index: 0, children: [] }] },
       ]);
-      browser.bookmarks.search.resolves([]);
       browser.storage.local.get.resolves({ lastSyncedState: snapshot, tombstones: [] });
       global.fetch.callsFake(async (url, opts) => {
         if (opts && opts.method === "PUT") return { ok: true, status: 201 };
@@ -2004,7 +1993,6 @@ describe("Background Module", () => {
       browser.storage.local.remove.resolves();
       browser.storage.sync.get.resolves({});
       browser.bookmarks.getTree.resolves(germanTree());
-      browser.bookmarks.search.resolves([]);
       browser.storage.local.get.resolves({ lastSyncedState: baseline, tombstones });
       global.fetch.callsFake(async (url, opts) => {
         if (opts && opts.method === "PUT") return { ok: true, status: 201 };
@@ -2125,9 +2113,6 @@ describe("Background Module", () => {
       };
       walk(localTree[0], undefined);
       browser.bookmarks.get.callsFake(async (id) => [byId[id]]);
-      browser.bookmarks.search.callsFake(async (q) =>
-        Object.values(byId).filter((n) => (q.url || q.query ? n.url === (q.url || q.query) : n.title === q.title)),
-      );
       browser.bookmarks.move.rejects(new Error("It's not possible to move Places root folders."));
       browser.storage.local.get.resolves({ lastSyncedState: baseline, tombstones: [] });
       global.fetch.callsFake(async (url, opts) => {

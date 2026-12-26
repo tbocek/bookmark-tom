@@ -21,14 +21,6 @@ const MASS_CHANGE = 10;
 let localEventCount = 0;
 let pendingLocalEvents = 0;
 
-// Every bookmark of this browser by id, as it was after the last event (see
-// buildIdMap in bookmarks.js). Read at startup and after each sync, and kept
-// up to date by every event, the sync's own included.
-let idMap = {};
-// Events that arrive while the map is being read, to apply them again to
-// the new map; null when no read is running
-let eventsWhileLoading = null;
-
 // UI state
 let previousTabId = null;
 let confirmationTabId = null;
@@ -822,8 +814,6 @@ async function applySync(
   }
 
   const failures = [];
-  // The folders, read once for all the changes below
-  const folders = createFolderIndex();
   // A change the user makes meanwhile stops the changes here: going on could
   // undo it (move a bookmark they just moved, delete one they moved away)
   const interrupted = () => localChangedSince(localVersion);
@@ -844,7 +834,7 @@ async function applySync(
       ...(await modifyLocalBookmarks(
         localChanges.deletions,
         localChanges.insertions,
-        { folders, interrupted, done },
+        { interrupted, done },
       )),
     );
 
@@ -856,7 +846,7 @@ async function applySync(
 
     // Everything in the merged order
     failures.push(
-      ...(await arrangeFolders(pendingNewState, folders, interrupted)),
+      ...(await arrangeFolders(pendingNewState, interrupted)),
     );
     const finalBookmarks = await getLocalBookmarksSnapshot();
 
@@ -989,24 +979,6 @@ async function handleForcePushLocal(config) {
 //************************** BOOKMARK EVENTS **************************
 
 /**
- * Read the id map from the bookmarks. Events that arrive meanwhile may or
- * may not be in what is read; each sets a final state (a title, a place,
- * gone), so applying them again to the new map is harmless.
- */
-async function loadIdMap() {
-  eventsWhileLoading = [];
-  try {
-    const map = buildIdMap(await browser.bookmarks.getTree());
-    for (const [type, id, info] of eventsWhileLoading) {
-      updateIdMap(map, type, id, info);
-    }
-    idMap = map;
-  } finally {
-    eventsWhileLoading = null;
-  }
-}
-
-/**
  * The listener for one kind of bookmark event. Firefox reports the sync's
  * own changes too; those only update the id map. A change of the user's is
  * recorded: the tombstones for what it removes, renames or moves away
@@ -1021,17 +993,9 @@ async function loadIdMap() {
  */
 function queueBookmarkEvent(type) {
   return (id, info) => {
-    const own = takeOwnEvent(type, id, info);
-    const tombstones = own
-      ? []
-      : entriesRemovedBy(idMap, type, id, info).map((entry) =>
-          createTombstone(entry),
-        );
-    updateIdMap(idMap, type, id, info);
-    if (eventsWhileLoading) {
-      eventsWhileLoading.push([type, id, info]);
-    }
-    if (own) return undefined;
+    const removed = recordBookmarkEvent(type, id, info);
+    if (removed === null) return undefined;
+    const tombstones = removed.map(createTombstone);
 
     localEventCount++;
     pendingLocalEvents++;
@@ -1287,7 +1251,6 @@ if (typeof module === "undefined") {
   mergeCopies,
   removeDuplicateBookmarks,
   removeAllDuplicates,
-  loadIdMap,
   queueBookmarkEvent,
   displayConfirmationPage,
   closeConfirmationWindow,
