@@ -42,6 +42,7 @@ global.getDebugLogs = storageMod.getDebugLogs;
 // Load webdav.js and make functions global
 const webdavMod = loadModule("src/webdav.js");
 global.fetchWebDAV = webdavMod.fetchWebDAV;
+global.webdavFile = webdavMod.webdavFile;
 global.updateWebDAV = webdavMod.updateWebDAV;
 global.createRemoteChangedError = webdavMod.createRemoteChangedError;
 global.isRemoteUnchanged = webdavMod.isRemoteUnchanged;
@@ -752,7 +753,7 @@ describe("Background Module", () => {
 
       // Baseline is the pushed local state, so the next sync is a no-op
       expect(storedValue("lastSyncedState").map((b) => b.title)).to.include("X");
-      expect(storedValue("baselineAgreedWith")).to.equal(config.url);
+      expect(storedValue("baselineAgreedWith")).to.equal(webdavFile(config));
       expect(storedValue("tombstones").map((b) => b.title)).to.deep.equal([
         "Dup",
       ]);
@@ -1753,7 +1754,7 @@ describe("Background Module", () => {
         const baselines = browser.storage.local.set.getCalls().filter((c) => "lastSyncedState" in c.args[0]);
         expect(baselines).to.have.lengthOf(1);
         expect(baselines[0].args[0].lastSyncedState.map((b) => b.title)).to.include.members(["X", "Z"]);
-        expect(baselines[0].args[0].baselineAgreedWith).to.equal(config.url);
+        expect(baselines[0].args[0].baselineAgreedWith).to.equal(webdavFile(config));
       });
 
       it("a bookmark the user removes meanwhile is not put back", async () => {
@@ -2337,11 +2338,11 @@ describe("Background Module", () => {
 
       await syncAllBookmarks(config, false);
       expect(puts, "no file yet: written").to.have.lengthOf(1);
-      expect(store.baselineAgreedWith).to.equal(config.url);
+      expect(store.baselineAgreedWith).to.equal(webdavFile(config));
 
       await syncAllBookmarks(config, false);
       expect(puts, "nothing to do").to.have.lengthOf(1);
-      expect(store.baselineAgreedWith).to.equal(config.url);
+      expect(store.baselineAgreedWith).to.equal(webdavFile(config));
     });
 
     it("a bookmark the user moves while the sync writes it to WebDAV does not come back at its old place", async () => {
@@ -2358,7 +2359,7 @@ describe("Background Module", () => {
         // Y is new here: the sync pushes it
         const synced = (await getLocalBookmarksSnapshot()).filter((b) => b.title !== "Y");
         store.lastSyncedState = synced;
-        store.baselineAgreedWith = config.url;
+        store.baselineAgreedWith = webdavFile(config);
         store.tombstones = [];
         file = synced;
 
@@ -2397,7 +2398,7 @@ describe("Background Module", () => {
         // Z is new here: the sync pushes it, WebDAV stores it, the answer is lost
         const synced = (await getLocalBookmarksSnapshot()).filter((b) => b.title !== "Z");
         store.lastSyncedState = synced;
-        store.baselineAgreedWith = config.url;
+        store.baselineAgreedWith = webdavFile(config);
         store.tombstones = [];
         file = synced;
         loseAnswer = true;
@@ -2436,7 +2437,7 @@ describe("Background Module", () => {
         fakeBookmarks({ toolbar_____: [{ title: "X", url: "https://X.ex/" }] }).install(browser.bookmarks);
         const here = await getLocalBookmarksSnapshot();
         store.lastSyncedState = here;
-        store.baselineAgreedWith = config.url;
+        store.baselineAgreedWith = webdavFile(config);
         store.tombstones = [];
         // Another machine deleted X: removing it here asks first
         file = [...here.filter((b) => !b.url), { ...site("X", 0), deleted: true, deletedAt: 1 }];
@@ -2573,11 +2574,14 @@ describe("Background Module", () => {
         await saveLastSyncedState(here, null);
       } else if (baseline === "other file") {
         // Agreed with the file this machine synced with before
-        await saveLastSyncedState(here, "http://dav/before.json");
+        await saveLastSyncedState(here, webdavFile({ ...config, url: "http://dav/before.json" }));
+      } else if (baseline === "other login") {
+        // The same address serves another account's file
+        await saveLastSyncedState(here, webdavFile({ ...config, username: "someone else" }));
       } else {
         // None (only the baseline removed): what it was agreed with counts
         // for nothing
-        store.baselineAgreedWith = config.url;
+        store.baselineAgreedWith = webdavFile(config);
       }
       store.tombstones = [];
       const dev = ["Bookmarks Menu", "Dev"];
@@ -2600,7 +2604,7 @@ describe("Background Module", () => {
         "Bookmarks Toolbar/GitHub",
         "Bookmarks Toolbar/Work/MDN",
       ]);
-      expect(store.baselineAgreedWith, "agreed from now on").to.equal(config.url);
+      expect(store.baselineAgreedWith, "agreed from now on").to.equal(webdavFile(config));
     }
 
     it("a machine that joins keeps its bookmarks where they are and pushes them, also those WebDAV has elsewhere", async () => {
@@ -2613,6 +2617,10 @@ describe("Background Module", () => {
 
     it("the same for a machine pointed at another WebDAV file", async () => {
       await joinWithOwnLayout("other file");
+    });
+
+    it("the same for a machine that logs in to another account at the same address", async () => {
+      await joinWithOwnLayout("other login");
     });
 
     it("a machine that joins still deletes what WebDAV has a tombstone for, and pushes what it deleted before", async () => {
@@ -2645,10 +2653,10 @@ describe("Background Module", () => {
 
       const agreed = [{ title: "", path: [] }];
       store.lastSyncedState = agreed;
-      store.baselineAgreedWith = config.url;
+      store.baselineAgreedWith = webdavFile(config);
       await initializeBaseline();
       expect(store.lastSyncedState).to.equal(agreed);
-      expect(store.baselineAgreedWith).to.equal(config.url);
+      expect(store.baselineAgreedWith).to.equal(webdavFile(config));
     });
 
     it("a first sync that waits for confirmation leaves the baseline not agreed", async () => {

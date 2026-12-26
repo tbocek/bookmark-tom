@@ -48,7 +48,7 @@ async function getLastSyncedState() {
 /**
  * Save the baseline.
  * @param {Array} state
- * @param {string|null} agreedWith - The url of the WebDAV file this browser
+ * @param {string|null} agreedWith - The WebDAV file (webdavFile) this browser
  *   agrees on it with: a sync wrote or confirmed it there. null for a
  *   baseline taken from the bookmarks here (startup, none stored) - see
  *   isBaselineAgreed.
@@ -61,14 +61,15 @@ async function saveLastSyncedState(state, agreedWith = null) {
 }
 
 /**
- * Did this browser and the WebDAV file at `url` agree on the baseline? Not
- * when it was taken from the bookmarks here and no sync has written or
- * confirmed it since, nor when it was agreed with another file (the address
- * changed), nor when an earlier version saved it, which did not record this.
+ * Did this browser and the WebDAV file `file` (webdavFile) agree on the
+ * baseline? Not when it was taken from the bookmarks here and no sync has
+ * written or confirmed it since, nor when it was agreed with another file
+ * (the address or the login changed), nor when an earlier version saved it,
+ * which did not record this.
  */
-async function isBaselineAgreed(url) {
+async function isBaselineAgreed(file) {
   const storage = await browser.storage.local.get(["baselineAgreedWith"]);
-  return Boolean(url) && storage.baselineAgreedWith === url;
+  return Boolean(file) && storage.baselineAgreedWith === file;
 }
 
 // ============================================

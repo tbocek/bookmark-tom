@@ -234,7 +234,7 @@ function baselineAfterApply(baseline, done, bookmarks) {
 /**
  * The part WebDAV knows of a baseline this browser never agreed on with this
  * WebDAV file (a new machine, storage cleared, WebDAV set up after installing,
- * or pointed at another file): the entries WebDAV has or has a tombstone
+ * or pointed at another file or login): the entries WebDAV has or has a tombstone
  * for. Merged against all of it, a bookmark here that WebDAV has in another
  * folder would look moved by another machine and follow it there, and a
  * second copy would be deleted. Left out, the bookmarks here that WebDAV

@@ -47,6 +47,15 @@ async function webdavRequest(config, url, options, read = (response) => response
   }
 }
 
+/**
+ * What tells one bookmark file from another: its address and the login. Some
+ * servers serve each account its own file at the same address (Nextcloud's
+ * /remote.php/webdav/).
+ */
+function webdavFile(config) {
+  return JSON.stringify([config.url, config.username]);
+}
+
 function addCacheBuster(url) {
   const cacheBuster = `cb=${Date.now()}`;
   return url.includes("?") ? `${url}&${cacheBuster}` : `${url}?${cacheBuster}`;
@@ -243,6 +252,7 @@ async function loadConfig() {
   WEBDAV_TIMEOUT_MS,
   basicAuthorization,
   addCacheBuster,
+  webdavFile,
   readWebDAV,
   fetchWebDAV,
   webdavFolderExists,

@@ -471,8 +471,7 @@ async function syncAllBookmarks(config, inBackground) {
 }
 
 async function syncAllBookmarksOnce(config, inBackground) {
-  const { url } = config;
-  if (!url) {
+  if (!config.url) {
     await setSyncStatus("Not configured - set WebDAV URL in options");
     return;
   }
@@ -515,7 +514,7 @@ async function syncAllBookmarksOnce(config, inBackground) {
     if (localChangedSince(localVersion)) throw createLocalChangedError();
     await updateWebDAVIfUnchanged(config, localBookmarks, remoteData);
     // Save initial state
-    await saveLastSyncedState(localBookmarks, url);
+    await saveLastSyncedState(localBookmarks, webdavFile(config));
     await setSyncStatus(`Initial sync: ${formatSyncTime()}`);
     return;
   }
@@ -525,7 +524,7 @@ async function syncAllBookmarksOnce(config, inBackground) {
     await getLastSyncedState(),
     rootNames,
   );
-  let agreed = await isBaselineAgreed(url);
+  let agreed = await isBaselineAgreed(webdavFile(config));
   // None (storage cleared while Firefox runs): the bookmarks here, as at
   // startup. Saved now, so that changes from here on are recorded against it.
   if (oldRemoteState.length === 0) {
@@ -538,9 +537,10 @@ async function syncAllBookmarksOnce(config, inBackground) {
   // write compare the file with it.
   const currentRemoteState = normalizeStoredState(remoteData, rootNames);
   // A baseline not agreed with this file (taken from the bookmarks here, or
-  // agreed with a file at another address): what WebDAV lacks is pushed, what
-  // only it has is added here, and its tombstones still remove what they
-  // name. Nothing here follows WebDAV into another folder.
+  // agreed with the file at another address or of another login): what
+  // WebDAV lacks is pushed, what only it has is added here, and its
+  // tombstones still remove what they name. Nothing here follows WebDAV into
+  // another folder.
   if (!agreed) {
     oldRemoteState = baselineKnownTo(oldRemoteState, currentRemoteState);
   }
@@ -579,7 +579,7 @@ async function syncAllBookmarksOnce(config, inBackground) {
     // it in the baseline, removing it later would look like the other side's
     // addition and bring it back.
     if (!localChangedSince(localVersion)) {
-      await saveLastSyncedState(localBookmarks, url);
+      await saveLastSyncedState(localBookmarks, webdavFile(config));
     }
     // What waits for confirmation (a page, or behind the notification) is out
     // of date: there is nothing to apply. The page closes without taking the
@@ -871,7 +871,7 @@ async function applySync(
     // write is not in it (one made before the bookmarks were read stopped the
     // sync above), so the next sync takes it as a change against what was
     // written, also for what this sync pushed.
-    await saveLastSyncedState(finalBookmarks, config.url);
+    await saveLastSyncedState(finalBookmarks, webdavFile(config));
     baselineSaved = true;
   } finally {
     if (!baselineSaved && hasChanges(done)) {
@@ -882,7 +882,7 @@ async function applySync(
           await getLocalBookmarksSnapshot(),
         );
         if (JSON.stringify(recorded) !== JSON.stringify(baseline)) {
-          await saveLastSyncedState(recorded, config.url);
+          await saveLastSyncedState(recorded, webdavFile(config));
         }
       } catch (error) {
         console.error("Could not record the applied changes:", error);
@@ -935,7 +935,7 @@ async function handleForcePushLocal(config) {
 
   const tombstones = getTombstones(newRemoteData);
   await saveLocalTombstones(tombstones);
-  await saveLastSyncedState(localBookmarks, config.url);
+  await saveLastSyncedState(localBookmarks, webdavFile(config));
 
   await setSyncStatus(`Pushed local as master: ${formatSyncTime()}`);
   await finishSync();
