@@ -105,29 +105,31 @@ describe("Storage Module", () => {
   });
 
   describe("saveLastSyncedState()", () => {
-    it("saves the state, as agreed with WebDAV unless told otherwise", async () => {
-      await saveLastSyncedState([{ title: "X" }]);
-      await saveLastSyncedState([{ title: "Y" }], { agreed: false });
+    it("saves the state with the WebDAV file it was agreed with, or none", async () => {
+      await saveLastSyncedState([{ title: "X" }], "http://dav/a.json");
+      await saveLastSyncedState([{ title: "Y" }]);
 
       expect(browser.storage.local.set.firstCall.args[0]).to.deep.equal({
         lastSyncedState: [{ title: "X" }],
-        baselineAgreed: true,
+        baselineAgreedWith: "http://dav/a.json",
       });
       expect(browser.storage.local.set.secondCall.args[0]).to.deep.equal({
         lastSyncedState: [{ title: "Y" }],
-        baselineAgreed: false,
+        baselineAgreedWith: null,
       });
     });
   });
 
   describe("isBaselineAgreed()", () => {
-    it("is true only once a sync agreed on the baseline", async () => {
-      browser.storage.local.get.resolves({ baselineAgreed: true });
-      expect(await isBaselineAgreed()).to.be.true;
-      browser.storage.local.get.resolves({ baselineAgreed: false });
-      expect(await isBaselineAgreed()).to.be.false;
+    it("is true only for the file a sync agreed on the baseline with", async () => {
+      browser.storage.local.get.resolves({ baselineAgreedWith: "http://dav/a.json" });
+      expect(await isBaselineAgreed("http://dav/a.json")).to.be.true;
+      expect(await isBaselineAgreed("http://dav/b.json"), "another file").to.be.false;
+      browser.storage.local.get.resolves({ baselineAgreedWith: null });
+      expect(await isBaselineAgreed("http://dav/a.json"), "taken from this browser").to.be.false;
       browser.storage.local.get.resolves({});
-      expect(await isBaselineAgreed(), "saved by an earlier version").to.be.false;
+      expect(await isBaselineAgreed("http://dav/a.json"), "saved by an earlier version").to.be.false;
+      expect(await isBaselineAgreed(undefined), "no address").to.be.false;
     });
   });
 

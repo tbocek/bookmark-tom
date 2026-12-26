@@ -671,11 +671,12 @@ function pairMoves(deletions, insertions) {
 }
 
 /**
- * Move a bookmark from `move.from` to `move.to` (path and index).
+ * Move a bookmark from `move.from` to `move.to` (path and index). Copies are
+ * one bookmark to the sync: the first moves, the others go as with a deletion.
  * @returns {Promise<boolean>} false if the bookmark could not be found
  */
 async function moveBookmark(move) {
-  const [id] = bookmarkIdsAt(move.from.url, move.from.title, move.from.path);
+  const [id, ...copies] = bookmarkIdsAt(move.from.url, move.from.title, move.from.path);
   if (!id) return false;
 
   const parentId = await ensureFolder(move.to.path);
@@ -683,6 +684,7 @@ async function moveBookmark(move) {
   if (index !== null) {
     await ownBookmarks.move(id, { parentId, ...atIndex(index) });
   }
+  for (const copy of copies) await removeIfStillIn(copy, idMap[copy].parentId);
   return true;
 }
 

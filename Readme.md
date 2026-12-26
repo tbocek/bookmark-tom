@@ -286,7 +286,7 @@ Machine B: Syncs (X is deleted there too), then adds X again
 
 #### A Machine Joins
 
-The first sync of a machine (a new one, after reinstalling the extension, or when WebDAV is set up after installing) has no state it agreed on with WebDAV. It adds what only WebDAV has and pushes what only this machine has, also where WebDAV has the same bookmark in another folder: nothing moves or disappears because WebDAV has it elsewhere.
+The first sync of a machine (a new one, after reinstalling the extension, when WebDAV is set up after installing, or when it is pointed at another WebDAV file) has no state it agreed on with WebDAV. It adds what only WebDAV has and pushes what only this machine has, also where WebDAV has the same bookmark in another folder: nothing moves or disappears because WebDAV has it elsewhere.
 
 ```
 WebDAV:      Bookmarks Menu/Dev: GitHub, MDN        (from machine A)

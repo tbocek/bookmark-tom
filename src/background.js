@@ -528,7 +528,7 @@ async function syncAllBookmarksOnce(
       remoteData,
     );
     // Save initial state
-    await saveLastSyncedState(localBookmarks);
+    await saveLastSyncedState(localBookmarks, url);
     await setSyncStatus(`Initial sync: ${formatSyncTime()}`);
     return;
   }
@@ -538,20 +538,21 @@ async function syncAllBookmarksOnce(
     await getLastSyncedState(),
     rootNames,
   );
-  let agreed = await isBaselineAgreed();
+  let agreed = await isBaselineAgreed(url);
   // None (storage cleared while Firefox runs): the bookmarks here, as at
   // startup. Saved now, so that changes from here on are recorded against it.
   if (oldRemoteState.length === 0) {
     oldRemoteState = localBookmarks;
     agreed = false;
-    await saveLastSyncedState(localBookmarks, { agreed: false });
+    await saveLastSyncedState(localBookmarks, null);
   }
 
   // Current remote state. `remoteData` stays as read: the checks before each
   // write compare the file with it.
   const currentRemoteState = normalizeStoredState(remoteData, rootNames);
-  // A baseline taken from the bookmarks here: what WebDAV lacks is pushed,
-  // what only it has is added here, and its tombstones still remove what they
+  // A baseline not agreed with this file (taken from the bookmarks here, or
+  // agreed with a file at another address): what WebDAV lacks is pushed, what
+  // only it has is added here, and its tombstones still remove what they
   // name. Nothing here follows WebDAV into another folder.
   if (!agreed) {
     oldRemoteState = baselineKnownTo(oldRemoteState, currentRemoteState);
@@ -597,7 +598,7 @@ async function syncAllBookmarksOnce(
     // it in the baseline, removing it later would look like the other side's
     // addition and bring it back.
     if (!localChangedSince(localVersion)) {
-      await saveLastSyncedState(localBookmarks);
+      await saveLastSyncedState(localBookmarks, url);
     }
     // What waits for confirmation (a page, or behind the notification) is out
     // of date: there is nothing to apply. The page closes without taking the
@@ -904,7 +905,7 @@ async function applySync(
       return;
     }
 
-    await saveLastSyncedState(finalBookmarks);
+    await saveLastSyncedState(finalBookmarks, config.url);
     baselineSaved = true;
   } finally {
     if (!baselineSaved && hasChanges(done)) {
@@ -915,7 +916,7 @@ async function applySync(
           await getLocalBookmarksSnapshot(),
         );
         if (JSON.stringify(recorded) !== JSON.stringify(baseline)) {
-          await saveLastSyncedState(recorded);
+          await saveLastSyncedState(recorded, config.url);
         }
       } catch (error) {
         console.error("Could not record the applied changes:", error);
@@ -978,7 +979,7 @@ async function handleForcePushLocal(config) {
 
   const tombstones = getTombstones(newRemoteData);
   await saveLocalTombstones(tombstones);
-  await saveLastSyncedState(localBookmarks);
+  await saveLastSyncedState(localBookmarks, config.url);
 
   await setSyncStatus(`Pushed local as master: ${formatSyncTime()}`);
   await finishSync();
@@ -1126,7 +1127,7 @@ async function handleClearTombstones(config, maxAgeDays) {
 async function initializeBaseline() {
   const lastSyncedState = await getLastSyncedState();
   if (lastSyncedState.length > 0) return;
-  await saveLastSyncedState(await getLocalBookmarksSnapshot(), { agreed: false });
+  await saveLastSyncedState(await getLocalBookmarksSnapshot(), null);
   await setSyncStatus(`Initialized baseline from local: ${formatSyncTime()}`);
 }
 

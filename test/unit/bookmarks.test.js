@@ -356,6 +356,31 @@ describe("Bookmarks Module", () => {
       expect(done.deletions, "not recorded as made").to.be.empty;
     });
 
+    it("moving a bookmark leaves a copy the user just moved elsewhere", async () => {
+      toolbar(
+        {
+          id: "f1",
+          title: "F1",
+          children: [
+            { id: "x1", title: "X", url: "http://x.com" },
+            { id: "x2", title: "X", url: "http://x.com" },
+          ],
+        },
+        { id: "f2", title: "F2", children: [] },
+        { id: "f3", title: "F3", children: [] },
+      );
+      browser.bookmarks.get.withArgs("x2").resolves([{ id: "x2", title: "X", url: "http://x.com", parentId: "f3" }]);
+
+      const failures = await modifyLocalBookmarks(
+        [{ title: "X", url: "http://x.com", path: ["Toolbar", "F1"], index: 0 }],
+        [{ title: "X", url: "http://x.com", path: ["Toolbar", "F2"], index: 0 }],
+      );
+
+      expect(failures).to.be.empty;
+      expect(browser.bookmarks.move.calledWithMatch("x1", { parentId: "f2" })).to.be.true;
+      expect(browser.bookmarks.remove.called, "left where the user put it").to.be.false;
+    });
+
     it("a bookmark the user just removed is no failure", async () => {
       toolbar({ id: "x", title: "X", url: "http://x.com" });
       browser.bookmarks.get.withArgs("x").rejects(new Error("Bookmark not found"));
@@ -730,6 +755,25 @@ describe("Bookmarks Module", () => {
       await apply([site("X", 0)], [], [site("a", 0)]);
 
       expect(fake.titles(TB)).to.deep.equal(["a"]);
+    });
+
+    it("moving a bookmark moves one copy and removes the others, so its old folder can go", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: [
+          { title: "Old", children: [{ title: "X", url: "https://X.ex/" }, { title: "X", url: "https://X.ex/" }] },
+          { title: "New", children: [] },
+        ],
+      }).install(browser.bookmarks);
+
+      const failures = await modifyLocalBookmarks(
+        [site("X", 0, [TB, "Old"]), folder("Old", 0)],
+        [site("X", 0, [TB, "New"])],
+      );
+
+      expect(failures).to.be.empty;
+      expect(fake.titles(TB)).to.deep.equal(["New"]);
+      expect(fake.titles(TB, "New")).to.deep.equal(["X"]);
+      expect(browser.bookmarks.create.called, "moved, not created").to.be.false;
     });
   });
 
