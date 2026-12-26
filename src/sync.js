@@ -359,7 +359,7 @@ function mergeStates(oldState, localState, remoteState) {
     if (!baseline.has(key) && !local.active.has(key)) newState.push(entry);
   }
 
-  return { newState };
+  return newState;
 }
 
 // ============================================
@@ -520,7 +520,7 @@ function calcSyncChanges(oldRemoteState, currentLocalState, currentRemoteState) 
   const local = currentLocalState || [];
   const remote = currentRemoteState || [];
 
-  const { newState: merged } = mergeStates(baseline, local, remote);
+  const merged = mergeStates(baseline, local, remote);
   const newState = orderFolders(
     protectFoldersWithContent(merged),
     baseline,
@@ -545,7 +545,6 @@ function calcSyncChanges(oldRemoteState, currentLocalState, currentRemoteState) 
   diffStates,
   mergeStates,
   movedKeys,
-  orderFolders,
   protectFoldersWithContent,
   folderKey,
   foldersHolding,
@@ -561,8 +560,8 @@ function calcSyncChanges(oldRemoteState, currentLocalState, currentRemoteState) 
   rootFolderId,
   canonicalizeRootNames,
   rootFolderIndex,
-  isSyncableEntry,
   normalizeStoredState,
   baselineAfterApply,
   baselineKnownTo,
+  placeFreeKey,
 });

@@ -53,7 +53,7 @@ To make this extension/addon work, enter your WebDAV settings in the options:
 * **Ask before applying sync changes**: "Only for removals or more than 10 changes" (default) or "Always".
 * **Save** stores the settings. **Test connection** reads the file on WebDAV to check them and saves them if that works. If the file does not exist yet, it checks that its folder does.
 * **Download config** / **Load config** save the settings to a file and read them back, to set up another machine. The file holds your password in clear text.
-* **Clear tombstones older than** removes old tombstones (see [Tombstones](#tombstones)) on WebDAV and in this browser.
+* **Clear tombstones older than** removes old tombstones (see [Tombstones](#tombstones)) on WebDAV and in this browser. Deletions made in this browser that have not reached WebDAV yet keep theirs.
 * **Push this version to WebDAV**: see [This Version Is Master](#this-version-is-master).
 * **Show debug logs** prints the changes of the last 3 syncs that changed something to the browser console, and for the newest one also the states it merged (baseline, this browser, WebDAV, result).
 
@@ -149,7 +149,7 @@ Tombstones serve several purposes:
 Tombstones are cleaned up when:
 - The bookmark is recreated (revived)
 - A folder tombstone exists but the folder has content (folder survives)
-- You clear them in the options ("Clear tombstones older than"). A machine that has not synced since then may bring those bookmarks back.
+- You clear them in the options ("Clear tombstones older than"). A machine that has not synced since then may bring those bookmarks back. Deletions made in this browser that have not reached WebDAV yet keep their tombstones.
 
 ### No Conflicts to Resolve
 
@@ -320,6 +320,8 @@ Machine A, B, C all start with same bookmarks
      then F stays with that content
 ```
 
+Two machines never overwrite each other's sync. Before it writes, a sync reads the file again; if another machine wrote since the sync read it, it writes nothing and merges again against the new file. The write itself goes through only if the file is still the version read (If-Match with the file's ETag), which closes the moment between that check and the write on servers with ETags, such as Nextcloud. A server that refuses such writes although the file did not change gets the write without the condition. A write the server stored but whose answer got lost (a timeout, a dropped connection) counts as written once a new read shows it on WebDAV.
+
 ### Preventing Sync Loops
 
 Firefox reports every bookmark change as an event, also the changes the sync makes itself. The sync registers each change before it makes it (`ownBookmarks` in `bookmarks.js`), and the bookmark listeners take that event out again:
@@ -338,7 +340,7 @@ This prevents:
 - Sync-applied changes being recorded as new local changes
 - Cascading sync operations
 
-A change the user makes while a sync applies its changes is still recorded, and the sync stops right there, so that nothing it would do next undoes the change (moving back a bookmark the user just moved). It writes nothing to WebDAV. What it changed here until then is recorded as synced, and the next sync does the rest from the new state.
+A change the user makes while a sync applies its changes is still recorded, and the sync stops right there, so that nothing it would do next undoes the change (moving back a bookmark the user just moved). It writes nothing to WebDAV. What it changed here until then is recorded as synced, and the next sync does the rest from the new state. A change made while the sync writes to WebDAV comes too late to stop it: the next sync takes it as a change against what was written.
 
 ### Folders Without a Name and Separators
 

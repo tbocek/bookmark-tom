@@ -11,6 +11,7 @@ global.syncTitle = syncMod.syncTitle;
 global.rootFolderId = syncMod.rootFolderId;
 global.rootFolderIndex = syncMod.rootFolderIndex;
 global.movedKeys = syncMod.movedKeys;
+global.placeFreeKey = syncMod.placeFreeKey;
 
 const mod = loadModule("src/bookmarks.js");
 const {
@@ -215,6 +216,27 @@ describe("Bookmarks Module", () => {
       expect(folderIdAt([TB, "", "Inner"]), "in a folder without a name").to.be.null;
     });
 
+    it("of two folders with the same name, takes the first", async () => {
+      browser.bookmarks.getTree.resolves([
+        {
+          id: "root",
+          title: "",
+          children: [
+            {
+              id: "toolbar_____",
+              title: TB,
+              children: [
+                { id: "f1", title: "F", children: [] },
+                { id: "f2", title: "F", children: [] },
+              ],
+            },
+          ],
+        },
+      ]);
+      await loadIdMap();
+      expect(folderIdAt([TB, "F"])).to.equal("f1");
+    });
+
     it("finds every copy of a bookmark at its path, and only there", () => {
       expect(bookmarkIdsAt("http://x.com", "X", [TB])).to.deep.equal(["x2", "x3"]);
       expect(bookmarkIdsAt("http://x.com", "X", [TB, "News"])).to.deep.equal(["x1"]);
@@ -379,6 +401,29 @@ describe("Bookmarks Module", () => {
       expect(failures).to.be.empty;
       expect(browser.bookmarks.move.calledWithMatch("x1", { parentId: "f2" })).to.be.true;
       expect(browser.bookmarks.remove.called, "left where the user put it").to.be.false;
+    });
+
+    it("removing copies leaves one the user moves meanwhile where the user put it", async () => {
+      const X = { title: "X", url: "http://x.com" };
+      for (const insertions of [[], [{ ...X, path: ["Toolbar", "F2"], index: 0 }]]) {
+        browser.bookmarks.remove.resetHistory();
+        toolbar(
+          { id: "f1", title: "F1", children: ["x1", "x2", "x3"].map((id) => ({ id, ...X })) },
+          { id: "f2", title: "F2", children: [] },
+          { id: "f3", title: "F3", children: [] },
+        );
+        // While the sync removes a copy, the user moves x3 to F3; its event
+        // arrives before the sync gets to x3
+        browser.bookmarks.get.withArgs("x3").resolves([{ id: "x3", ...X, parentId: "f3" }]);
+        browser.bookmarks.remove.callsFake(async () => {
+          recordBookmarkEvent("moved", "x3", { parentId: "f3", oldParentId: "f1", index: 0, oldIndex: 2 });
+        });
+
+        await modifyLocalBookmarks([{ ...X, path: ["Toolbar", "F1"], index: 0 }], insertions);
+
+        const removed = browser.bookmarks.remove.args.map(([id]) => id);
+        expect(removed, insertions.length ? "move" : "deletion").to.not.include("x3");
+      }
     });
 
     it("a bookmark the user just removed is no failure", async () => {

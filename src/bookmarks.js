@@ -2,8 +2,8 @@
  * Browser bookmark operations
  * Functions for reading, modifying, and managing local bookmarks
  *
- * Note: Uses arraysEqual(), movedKeys() and the root folder helpers from
- * sync.js (loaded first via manifest). Root folders always go by the names
+ * Note: Uses arraysEqual(), placeFreeKey(), movedKeys() and the root folder
+ * helpers from sync.js (loaded first via manifest). Root folders always go by the names
  * the sync uses (syncTitle), never by the translated names Firefox shows.
  *
  * Folders without a name are not synced, nor is anything inside them: a path
@@ -139,7 +139,7 @@ function childKey(node) {
   if (isSeparator(node)) return null;
   const title = syncTitle(node);
   if (!node.url && title === "") return null;
-  return JSON.stringify([title, node.url || ""]);
+  return placeFreeKey({ title, url: node.url });
 }
 
 /**
@@ -240,10 +240,6 @@ function buildIdMap(tree) {
 // and kept up to date by updateIdMap.
 const mapIndexes = new WeakMap();
 
-function nameKey(title, url) {
-  return JSON.stringify([title, url || ""]);
-}
-
 /** The indexes of `map`: { byName, byParent }, key -> Set of ids. */
 function indexesOf(map) {
   if (!mapIndexes.has(map)) {
@@ -260,20 +256,21 @@ function indexEntry(map, entry) {
     if (!index.has(key)) index.set(key, new Set());
     index.get(key).add(entry.id);
   };
-  add(indexes.byName, nameKey(entry.title, entry.url));
+  add(indexes.byName, placeFreeKey(entry));
   add(indexes.byParent, entry.parentId);
 }
 
 function unindexEntry(map, entry) {
   const indexes = mapIndexes.get(map);
   if (!indexes) return;
-  indexes.byName.get(nameKey(entry.title, entry.url))?.delete(entry.id);
+  indexes.byName.get(placeFreeKey(entry))?.delete(entry.id);
   indexes.byParent.get(entry.parentId)?.delete(entry.id);
 }
 
-/** The ids in `map` with this title and url ("" for folders). */
-function idsNamed(map, title, url) {
-  return indexesOf(map).byName.get(nameKey(title, url)) || [];
+/** The ids of the id map with this title and url ("" for folders) at `path`. */
+function idsAt(title, url, path) {
+  const named = indexesOf(idMap).byName.get(placeFreeKey({ title, url })) || [];
+  return [...named].filter((id) => arraysEqual(idMap[id].path, path));
 }
 
 /** The ids of everything inside folder `id`, at any depth. */
@@ -463,12 +460,7 @@ function folderIdAt(path) {
     }
     return null;
   }
-  const parentPath = path.slice(0, -1);
-  for (const id of idsNamed(idMap, path[path.length - 1], "")) {
-    const entry = idMap[id];
-    if (entry.path !== null && arraysEqual(entry.path, parentPath)) return id;
-  }
-  return null;
+  return idsAt(path[path.length - 1], "", path.slice(0, -1))[0] || null;
 }
 
 /**
@@ -476,10 +468,7 @@ function folderIdAt(path) {
  * than one if there are copies.
  */
 function bookmarkIdsAt(url, title, path) {
-  if (!url) return [];
-  return [...idsNamed(idMap, title, url)].filter(
-    (id) => idMap[id].path !== null && arraysEqual(idMap[id].path, path),
-  );
+  return url ? idsAt(title, url, path) : [];
 }
 
 /**
@@ -544,7 +533,7 @@ function retrieveLocalBookmarks(bookmarks) {
       const title = syncTitle(node);
       // At the top: the tree root (no name) and the root folders
       const top = path.length === 0;
-      const key = top ? JSON.stringify([title, node.url || ""]) : childKey(node);
+      const key = top ? placeFreeKey({ title, url: node.url }) : childKey(node);
       if (key === null) continue;
 
       if (!read.has(key)) {
@@ -679,12 +668,12 @@ async function moveBookmark(move) {
   const [id, ...copies] = bookmarkIdsAt(move.from.url, move.from.title, move.from.path);
   if (!id) return false;
 
+  await removeCopies(copies);
   const parentId = await ensureFolder(move.to.path);
   const index = await firefoxIndex(parentId, move.to.index, id);
   if (index !== null) {
     await ownBookmarks.move(id, { parentId, ...atIndex(index) });
   }
-  for (const copy of copies) await removeIfStillIn(copy, idMap[copy].parentId);
   return true;
 }
 
@@ -732,11 +721,7 @@ async function modifyLocalBookmarks(
   for (const del of deletions.filter((entry) => entry.url)) {
     if (interrupted()) return failures;
     try {
-      let all = true;
-      for (const id of bookmarkIdsAt(del.url, del.title, del.path)) {
-        if (!(await removeIfStillIn(id, idMap[id].parentId))) all = false;
-      }
-      if (all) made(del);
+      if (await removeCopies(bookmarkIdsAt(del.url, del.title, del.path))) made(del);
     } catch (error) {
       console.error("Error deleting bookmark:", del, error);
       failures.push(applyFailure("delete", del, error));
@@ -818,6 +803,22 @@ async function removeIfStillIn(id, parentId) {
   return true;
 }
 
+/**
+ * Remove the copies `ids` of a bookmark, each only if Firefox still has it in
+ * the folder the id map has it in now (see removeIfStillIn). The folders are
+ * read before anything is removed: read later, the id map could already show
+ * a copy the user moved meanwhile at its new place.
+ * @returns {Promise<boolean>} false if one is somewhere else now, or gone
+ */
+async function removeCopies(ids) {
+  const places = ids.map((id) => [id, idMap[id].parentId]);
+  let all = true;
+  for (const [id, parentId] of places) {
+    if (!(await removeIfStillIn(id, parentId))) all = false;
+  }
+  return all;
+}
+
 /** Does folder `id` hold a bookmark anywhere inside (separators aside)? */
 async function holdsBookmarks(id) {
   for (const child of await browser.bookmarks.getChildren(id)) {
@@ -857,7 +858,6 @@ async function removeEmptyFolder(id) {
  */
 async function arrangeFolders(target, interrupted = () => false) {
   const failures = [];
-  const keyOf = (entry) => JSON.stringify([entry.title, entry.url || ""]);
   const byPath = (entries) => {
     const groups = new Map();
     for (const entry of entries) {
@@ -874,11 +874,11 @@ async function arrangeFolders(target, interrupted = () => false) {
   for (const [pathKey, wanted] of byPath(target)) {
     const current = (here.get(pathKey) || [])
       .sort((a, b) => a.index - b.index)
-      .map(keyOf);
+      .map(placeFreeKey);
     const present = new Set(current);
     const order = wanted
       .sort((a, b) => a.index - b.index)
-      .map(keyOf)
+      .map(placeFreeKey)
       .filter((key) => present.has(key));
     const moved = movedKeys(order, current);
     if (moved.size === 0) continue;
@@ -921,7 +921,6 @@ async function arrangeFolders(target, interrupted = () => false) {
   ownBookmarks,
   isSeparator,
   childKey,
-  syncedChildren,
   firefoxIndex,
   buildIdMap,
   entriesRemovedBy,

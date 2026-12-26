@@ -21,23 +21,27 @@ document.addEventListener("DOMContentLoaded", () => {
     "clear-tombstones-button",
   );
 
-  // Load existing config
-  browser.storage.sync
-    .get([
-      "webdavUrl",
-      "webdavUsername",
-      "webdavPassword",
-      "checkIntervalMinutes",
-      "confirmMode",
-    ])
-    .then((config) => {
-      webdavUrlInput.value = config.webdavUrl || "";
-      usernameInput.value = config.webdavUsername || "";
-      passwordInput.value = config.webdavPassword || "";
-      checkIntervalMinutesInput.value = config.checkIntervalMinutes || "";
-      confirmModeSelect.value =
-        config.confirmMode === "always" ? "always" : "removals";
-    });
+  /** The settings in the form, as stored (and downloaded). */
+  function formConfig() {
+    return {
+      webdavUrl: webdavUrlInput.value,
+      webdavUsername: usernameInput.value,
+      webdavPassword: passwordInput.value,
+      checkIntervalMinutes: checkIntervalMinutesInput.value,
+      confirmMode: confirmModeSelect.value,
+    };
+  }
+
+  function fillForm(config) {
+    webdavUrlInput.value = config.webdavUrl || "";
+    usernameInput.value = config.webdavUsername || "";
+    passwordInput.value = config.webdavPassword || "";
+    checkIntervalMinutesInput.value = config.checkIntervalMinutes || "";
+    confirmModeSelect.value =
+      config.confirmMode === "always" ? "always" : "removals";
+  }
+
+  browser.storage.sync.get(Object.keys(formConfig())).then(fillForm);
 
   // Load and display tombstone count
   async function updateTombstoneCount() {
@@ -61,35 +65,31 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   async function storeConfiguration() {
-    await browser.storage.sync.set({
-      webdavUrl: webdavUrlInput.value,
-      webdavUsername: usernameInput.value,
-      webdavPassword: passwordInput.value,
-      checkIntervalMinutes: checkIntervalMinutesInput.value,
-      confirmMode: confirmModeSelect.value,
-    });
+    await browser.storage.sync.set(formConfig());
   }
 
   testButton.addEventListener("click", async () => {
     statusDiv.innerText = "";
     errorDiv.textContent = "";
 
-    const webdavUrl = webdavUrlInput.value;
-    const username = usernameInput.value;
-    const password = passwordInput.value;
+    const server = {
+      url: webdavUrlInput.value,
+      username: usernameInput.value,
+      password: passwordInput.value,
+    };
 
     try {
       spinner.classList.remove("hidden");
-      if (!webdavUrl) {
+      if (!server.url) {
         throw new Error("Enter the WebDAV URL");
       }
       // Reads the file as a sync does. A missing or empty file is fine (the
       // first sync creates it, if its folder exists); network, login and
       // server errors and a file that is not a bookmark list are reported.
-      const data = await fetchWebDAV(webdavUrl, username, password);
+      const data = await fetchWebDAV(server);
       let note = "";
       if (data === null) {
-        const folder = await webdavFolderExists(webdavUrl, username, password);
+        const folder = await webdavFolderExists(server);
         if (folder === false) {
           throw new Error("The folder for the file does not exist on the server");
         }
@@ -106,15 +106,9 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   saveConfigButton.addEventListener("click", () => {
-    const config = {
-      webdavUrl: webdavUrlInput.value,
-      webdavUsername: usernameInput.value,
-      webdavPassword: passwordInput.value,
-      checkIntervalMinutes: checkIntervalMinutesInput.value,
-      confirmMode: confirmModeSelect.value,
-    };
-    const configStr = JSON.stringify(config);
-    const blob = new Blob([configStr], { type: "application/json" });
+    const blob = new Blob([JSON.stringify(formConfig())], {
+      type: "application/json",
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -153,12 +147,7 @@ document.addEventListener("DOMContentLoaded", () => {
         }
         statusDiv.innerText = "";
         errorDiv.textContent = "";
-        webdavUrlInput.value = config.webdavUrl || "";
-        usernameInput.value = config.webdavUsername || "";
-        passwordInput.value = config.webdavPassword || "";
-        checkIntervalMinutesInput.value = config.checkIntervalMinutes || "";
-        confirmModeSelect.value =
-          config.confirmMode === "always" ? "always" : "removals";
+        fillForm(config);
         storeConfiguration().then(
           () => {
             statusDiv.innerText = "Configuration loaded and saved.";
@@ -181,7 +170,7 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       const result = await browser.runtime.sendMessage({
         command: "clearRemoteTombstones",
-        maxAgeDays: maxAgeDays,
+        maxAgeDays,
       });
       await updateTombstoneCount();
       if (result && result.success) {

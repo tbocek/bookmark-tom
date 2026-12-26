@@ -68,23 +68,7 @@ global.browser = {
   },
 };
 
-// Mock globals needed by webdav.js
-global.Headers = class Headers {
-  constructor() {
-    this._map = new Map();
-  }
-  set(key, value) {
-    this._map.set(key.toLowerCase(), value);
-  }
-  get(key) {
-    return this._map.get(key.toLowerCase());
-  }
-  has(key) {
-    return this._map.has(key.toLowerCase());
-  }
-};
-
-global.btoa = (str) => Buffer.from(str, "binary").toString("base64");
+// webdav.js uses Node's own Headers and btoa
 global.fetch = sinon.stub();
 
 // Global console stub for suppressing expected warnings in tests

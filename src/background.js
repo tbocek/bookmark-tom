@@ -4,11 +4,6 @@
  */
 
 //************************** CONSTANTS **************************
-const ACTIONS = {
-  SYNC: "Sync",
-  CANCEL: "cancelChanges",
-};
-
 // A sync that needs no confirmation still asks when it would add or remove
 // more than this many bookmarks (counted by url) on either side.
 const MASS_CHANGE = 10;
@@ -451,11 +446,14 @@ async function reportSyncFailure(error) {
 
 /**
  * Run one sync and show its outcome in the popup. Never throws.
+ * @param {Object} config - loadConfig()
+ * @param {boolean} inBackground - Not started by the user: changes that need
+ *   confirmation are announced with a notification instead of a tab
  * @returns {Promise<{success: boolean, error?: string, failures?: Array}>}
  */
-async function syncAllBookmarks(url, username, password, inBackground) {
+async function syncAllBookmarks(config, inBackground) {
   try {
-    await syncAllBookmarksOnce(url, username, password, inBackground);
+    await syncAllBookmarksOnce(config, inBackground);
     return { success: true };
   } catch (error) {
     if (isStaleSyncError(error)) {
@@ -472,13 +470,8 @@ async function syncAllBookmarks(url, username, password, inBackground) {
   }
 }
 
-async function syncAllBookmarksOnce(
-  url,
-  username,
-  password,
-  inBackground,
-) {
-  // Check if configured
+async function syncAllBookmarksOnce(config, inBackground) {
+  const { url } = config;
   if (!url) {
     await setSyncStatus("Not configured - set WebDAV URL in options");
     return;
@@ -512,7 +505,7 @@ async function syncAllBookmarksOnce(
   // Fetch remote state
   let remoteData;
   try {
-    remoteData = await fetchWebDAV(url, username, password);
+    remoteData = await fetchWebDAV(config);
   } catch (error) {
     throw new Error(`Could not read WebDAV: ${error.message}`);
   }
@@ -520,13 +513,7 @@ async function syncAllBookmarksOnce(
   // If remote doesn't exist, push local bookmarks
   if (remoteData === null) {
     if (localChangedSince(localVersion)) throw createLocalChangedError();
-    await updateWebDAVIfUnchanged(
-      url,
-      username,
-      password,
-      localBookmarks,
-      remoteData,
-    );
+    await updateWebDAVIfUnchanged(config, localBookmarks, remoteData);
     // Save initial state
     await saveLastSyncedState(localBookmarks, url);
     await setSyncStatus(`Initial sync: ${formatSyncTime()}`);
@@ -584,13 +571,7 @@ async function syncAllBookmarksOnce(
       JSON.stringify(remoteData);
     if (filteredTombstones.length !== remoteTombstones.length || renamed) {
       const newRemoteData = [...remoteActive, ...filteredTombstones];
-      await updateWebDAVIfUnchanged(
-        url,
-        username,
-        password,
-        newRemoteData,
-        remoteData,
-      );
+      await updateWebDAVIfUnchanged(config, newRemoteData, remoteData);
       await saveLocalTombstones(filteredTombstones);
     }
     // This browser and WebDAV agree, also on what both got since the last
@@ -634,10 +615,10 @@ async function syncAllBookmarksOnce(
       changes: {
         localIns: fmtArr(localChanges.insertions),
         localDel: fmtArr(localChanges.deletions),
-        localUpd: (localChanges.updates || []).map(fmtUpd),
+        localUpd: localChanges.updates.map(fmtUpd),
         remoteIns: fmtArr(remoteChanges.insertions),
         remoteDel: fmtArr(remoteChanges.deletions),
-        remoteUpd: (remoteChanges.updates || []).map(fmtUpd),
+        remoteUpd: remoteChanges.updates.map(fmtUpd),
       },
     };
   };
@@ -669,7 +650,7 @@ async function syncAllBookmarksOnce(
     // Nothing is removed from this browser and the change is small: apply
     // without asking. If anything changes meanwhile, or a local change fails,
     // applySync throws and syncAllBookmarks reports it.
-    await applySync({ url, username, password }, syncData);
+    await applySync(config, syncData);
     await finishSync({ restoreFocus: false });
     await setSyncStatus(
       `Last sync: ${formatSyncTime()} (applied automatically)`,
@@ -711,7 +692,7 @@ async function resyncAfterChange(config, error) {
   await closeConfirmationWindow();
   confirmationData = null;
   await reportChangedDuringSync(error);
-  await syncAllBookmarks(config.url, config.username, config.password, false);
+  await syncAllBookmarks(config, false);
 }
 
 /**
@@ -812,13 +793,7 @@ async function applySync(
   if (localChangedSince(localVersion)) {
     throw createLocalChangedError();
   }
-  const unchanged = await isRemoteUnchanged(
-    config.url,
-    config.username,
-    config.password,
-    remoteBookmarks,
-  );
-  if (!unchanged) {
+  if (!(await isRemoteUnchanged(config, remoteBookmarks))) {
     throw createRemoteChangedError();
   }
   if (localChangedSince(localVersion)) {
@@ -887,24 +862,15 @@ async function applySync(
 
     // Update remote, unless another machine wrote meanwhile (throws)
     const newRemoteData = [...finalBookmarks, ...filteredTombstones];
-    await updateWebDAVIfUnchanged(
-      config.url,
-      config.username,
-      config.password,
-      newRemoteData,
-      remoteBookmarks,
-    );
+    await updateWebDAVIfUnchanged(config, newRemoteData, remoteBookmarks);
 
     // Save tombstones locally. Changes recorded after this sync add theirs.
     await saveLocalTombstones(filteredTombstones);
 
-    // A change during the write: the written state may hold it without its
-    // tombstone, so it must stay a local change for the next sync. Only what
-    // this sync changed here goes into the baseline (below).
-    if (localChangedSince(localVersion)) {
-      return;
-    }
-
+    // Both sides have what was written. A change the user makes during the
+    // write is not in it (one made before the bookmarks were read stopped the
+    // sync above), so the next sync takes it as a change against what was
+    // written, also for what this sync pushed.
     await saveLastSyncedState(finalBookmarks, config.url);
     baselineSaved = true;
   } finally {
@@ -956,11 +922,7 @@ async function handleForcePushLocal(config) {
   // Fetch fresh rather than reuse the state the confirmation page was built
   // from: another machine may have written since. A failed fetch throws and
   // aborts before anything is written.
-  const remoteData = await fetchWebDAV(
-    config.url,
-    config.username,
-    config.password,
-  );
+  const remoteData = await fetchWebDAV(config);
 
   const newRemoteData = buildMasterRemoteState(
     localBookmarks,
@@ -969,13 +931,7 @@ async function handleForcePushLocal(config) {
   );
   // The tombstones above cover what remote held at this read; if another
   // machine wrote since, they would miss its entries.
-  await updateWebDAVIfUnchanged(
-    config.url,
-    config.username,
-    config.password,
-    newRemoteData,
-    remoteData,
-  );
+  await updateWebDAVIfUnchanged(config, newRemoteData, remoteData);
 
   const tombstones = getTombstones(newRemoteData);
   await saveLocalTombstones(tombstones);
@@ -1040,14 +996,7 @@ function queueBookmarkEvent(type) {
 async function queueSync(inBackground) {
   try {
     const config = await loadConfig();
-    await runExclusive(() =>
-      syncAllBookmarks(
-        config.url,
-        config.username,
-        config.password,
-        inBackground,
-      ),
-    );
+    await runExclusive(() => syncAllBookmarks(config, inBackground));
   } catch (error) {
     console.error("Sync failed:", error);
   }
@@ -1084,29 +1033,28 @@ async function handleClearTombstones(config, maxAgeDays) {
 
     // 1. Clear from remote (written only if something was cleared)
     let clearedRemote = 0;
-    const remoteData = await fetchWebDAV(
-      config.url,
-      config.username,
-      config.password,
-    );
+    const remoteData = await fetchWebDAV(config);
     if (remoteData !== null) {
       const remoteTombstones = getTombstones(remoteData);
       const remainingRemote = remoteTombstones.filter((t) => !shouldClear(t));
       clearedRemote = remoteTombstones.length - remainingRemote.length;
       if (clearedRemote > 0) {
         await updateWebDAVIfUnchanged(
-          config.url,
-          config.username,
-          config.password,
+          config,
           [...getActive(remoteData), ...remainingRemote],
           remoteData,
         );
       }
     }
 
-    // 2. Clear from local (the baseline holds no tombstones)
+    // 2. Clear from local (the baseline holds no tombstones). A deletion made
+    // here that has not reached WebDAV yet (still in the baseline) keeps its
+    // tombstone: without it, the next sync would bring the bookmark back.
+    const unsynced = new Set((await getLastSyncedState()).map(bookmarkKey));
     const localTombstones = await getLocalTombstones();
-    const remainingLocal = localTombstones.filter((t) => !shouldClear(t));
+    const remainingLocal = localTombstones.filter(
+      (t) => !shouldClear(t) || unsynced.has(bookmarkKey(t)),
+    );
     const clearedLocal = localTombstones.length - remainingLocal.length;
     if (clearedLocal > 0) {
       await saveLocalTombstones(remainingLocal);
@@ -1162,10 +1110,22 @@ if (typeof module === "undefined") {
     }
   });
 
-  const messageHandlers = {
-    [ACTIONS.SYNC]: (config, sender, message) =>
+  // What the pages ask for: { command, ... }. Each answers with its result.
+  // Read-only requests answer right away, even while a sync runs.
+  const readHandlers = {
+    // What the confirmation page shows; the states behind it stay here
+    getConfirmationData: () => {
+      if (!confirmationData) return null;
+      const { id, localChanges, remoteChanges } = confirmationData;
+      return { id, localChanges, remoteChanges };
+    },
+    getDebugLogs: () => getDebugLogs(),
+  };
+  // Everything else syncs or writes: one at a time
+  const queuedHandlers = {
+    proceed: (config, message, sender) =>
       handleSync(config, { id: message.id, tabId: sender?.tab?.id }),
-    [ACTIONS.CANCEL]: async (config, sender) => {
+    cancel: async (config, message, sender) => {
       // A tab restored after a browser restart is not the one opened here
       if (confirmationTabId === null && sender && sender.tab) {
         confirmationTabId = sender.tab.id;
@@ -1174,42 +1134,22 @@ if (typeof module === "undefined") {
       await dropPendingConfirmation();
       await closeConfirmationWindow();
     },
+    syncAllBookmarks: (config) => syncAllBookmarks(config, false),
+    forcePushLocal: (config) => handleForcePushLocal(config),
+    clearRemoteTombstones: (config, message) =>
+      handleClearTombstones(config, message.maxAgeDays),
   };
 
   browser.runtime.onMessage.addListener(async (message, sender) => {
     try {
-      // Read-only requests answer right away, even while a sync runs
-      if (message.command === "getConfirmationData") {
-        // What the page shows; the states behind it stay here
-        if (!confirmationData) return null;
-        const { id, localChanges, remoteChanges } = confirmationData;
-        return { id, localChanges, remoteChanges };
+      if (Object.hasOwn(readHandlers, message.command)) {
+        return await readHandlers[message.command]();
       }
-      if (message.command === "getDebugLogs") {
-        return await getDebugLogs();
-      }
-
+      if (!Object.hasOwn(queuedHandlers, message.command)) return undefined;
       const config = await loadConfig();
-
-      // Everything else syncs or writes: one at a time
-      const result = await runExclusive(async () => {
-        if (message.action && messageHandlers[message.action]) {
-          return await messageHandlers[message.action](config, sender, message);
-        } else if (message.command === "syncAllBookmarks") {
-          return await syncAllBookmarks(
-            config.url,
-            config.username,
-            config.password,
-            false,
-          );
-        } else if (message.command === "forcePushLocal") {
-          return await handleForcePushLocal(config);
-        } else if (message.command === "clearRemoteTombstones") {
-          return await handleClearTombstones(config, message.maxAgeDays);
-        }
-        return undefined;
-      });
-      return result;
+      return await runExclusive(() =>
+        queuedHandlers[message.command](config, message, sender),
+      );
     } catch (error) {
       console.error("Error in message handler:", error);
       return { success: false, error: error.message };
@@ -1246,12 +1186,7 @@ if (typeof module === "undefined") {
 
         await initializeBaseline();
 
-        await syncAllBookmarks(
-          config.url,
-          config.username,
-          config.password,
-          true,
-        );
+        await syncAllBookmarks(config, true);
       });
     } catch (error) {
       await setSyncStatus(String(error), { failed: true });
@@ -1270,19 +1205,16 @@ if (typeof module === "undefined") {
   buildMasterRemoteState,
   needsConfirmation,
   runExclusive,
-  mergeCopies,
   removeDuplicateBookmarks,
   removeAllDuplicates,
   queueBookmarkEvent,
   displayConfirmationPage,
   closeConfirmationWindow,
   syncAllBookmarks,
-  resyncAfterChange,
   handleSync,
   applySync,
   handleForcePushLocal,
   handleClearTombstones,
   initializeBaseline,
   formatSyncTime,
-  ACTIONS,
 });

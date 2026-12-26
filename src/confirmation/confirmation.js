@@ -372,20 +372,15 @@ document.addEventListener("DOMContentLoaded", async function () {
     actionSummary.textContent = `Proceed deletes ${plural(deletedRemote, "bookmark", "bookmarks")} from WebDAV.`;
   }
 
-  // Helper to show spinner
-  function showSpinner(spinner) {
-    spinner.classList.remove("hidden");
-  }
-
   // Proceed: one click applies the changes once
   proceedButton.addEventListener("click", async function () {
     proceedButton.disabled = true;
     actionError.replaceChildren();
-    showSpinner(spinner1);
+    spinner1.classList.remove("hidden");
 
     let result;
     try {
-      result = await browser.runtime.sendMessage({ action: "Sync", id: data?.id });
+      result = await browser.runtime.sendMessage({ command: "proceed", id: data?.id });
     } catch (error) {
       result = { success: false, error: error.message };
     }
@@ -401,7 +396,7 @@ document.addEventListener("DOMContentLoaded", async function () {
   });
 
   document.getElementById("cancel").addEventListener("click", function () {
-    browser.runtime.sendMessage({ action: "cancelChanges" });
+    browser.runtime.sendMessage({ command: "cancel" });
   });
 
   // "This version is master": overwrite WebDAV with this browser's bookmarks.
@@ -428,7 +423,7 @@ document.addEventListener("DOMContentLoaded", async function () {
     forcePushDisarm = null;
     forcePushButton.disabled = true;
     actionError.replaceChildren();
-    showSpinner(spinner7);
+    spinner7.classList.remove("hidden");
 
     // On success the background normally closes this tab
     let result;

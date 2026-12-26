@@ -12,6 +12,7 @@ global.calcSyncChanges = syncMod.calcSyncChanges;
 global.createTombstone = syncMod.createTombstone;
 global.bookmarkKey = syncMod.bookmarkKey;
 global.movedKeys = syncMod.movedKeys;
+global.placeFreeKey = syncMod.placeFreeKey;
 global.folderKey = syncMod.folderKey;
 global.foldersHolding = syncMod.foldersHolding;
 global.getActive = syncMod.getActive;
@@ -86,7 +87,6 @@ const {
   removeDuplicateBookmarks,
   removeAllDuplicates,
   formatSyncTime,
-  ACTIONS,
 } = bgMod;
 
 describe("Background Module", () => {
@@ -125,17 +125,6 @@ describe("Background Module", () => {
 
   afterEach(() => {
     sinon.restore();
-  });
-
-  // ============================================
-  // ACTIONS constant
-  // ============================================
-
-  describe("ACTIONS", () => {
-    it("defines expected action constants", () => {
-      expect(ACTIONS.SYNC).to.equal("Sync");
-      expect(ACTIONS.CANCEL).to.equal("cancelChanges");
-    });
   });
 
   // ============================================
@@ -668,6 +657,21 @@ describe("Background Module", () => {
       expect(saved.pop().args[0].tombstones.map((t) => t.title)).to.deep.equal(["Mine"]);
     });
 
+    it("keeps the tombstones here of deletions that have not reached WebDAV yet", async () => {
+      serve([x]);
+      // Deleted here while WebDAV was down: still in the baseline
+      browser.storage.local.get.resolves({
+        tombstones: [tomb("Unsynced", 40), tomb("Synced", 40)],
+        lastSyncedState: [{ title: "Unsynced", url: "http://Unsynced.com", path: ["Toolbar"], index: 0 }],
+      });
+
+      const result = await handleClearTombstones(config, 0);
+
+      expect(result).to.include({ success: true, clearedLocal: 1 });
+      const saved = browser.storage.local.set.getCalls().filter((c) => "tombstones" in c.args[0]);
+      expect(saved.pop().args[0].tombstones.map((t) => t.title)).to.deep.equal(["Unsynced"]);
+    });
+
     it("writes nothing when no tombstone is old enough", async () => {
       serve([x, tomb("New", 2)]);
       browser.storage.local.get.resolves({ tombstones: [tomb("Mine", 1)] });
@@ -912,7 +916,7 @@ describe("Background Module", () => {
       // machine creates the file.
       serveReads(null, snapshot);
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(putCalls()).to.be.empty;
       expect(messages().some((m) => m.includes("WebDAV changed"))).to.be.true;
@@ -1099,7 +1103,7 @@ describe("Background Module", () => {
         remote: base,
       });
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(browser.tabs.create.called, "no confirmation tab").to.be.false;
       expect(putCalls()).to.have.lengthOf(1);
@@ -1117,7 +1121,7 @@ describe("Background Module", () => {
       });
       browser.bookmarks.create.callsFake(async (props) => ({ id: "new-z", ...props }));
 
-      await syncAllBookmarks(config.url, config.username, config.password, true);
+      await syncAllBookmarks(config, true);
 
       const saved = browser.storage.local.set.getCalls().filter((c) => "lastSyncedState" in c.args[0]);
       expect(saved[0].args[0].lastSyncedState.map((b) => b.title), "the bookmarks here").to.deep.equal(["", "Toolbar", "X", "Y"]);
@@ -1136,7 +1140,7 @@ describe("Background Module", () => {
         remote: [root, toolbar, entry("X", 0), tombstoneV],
       });
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       const pushedV = putCalls().some((c) =>
         JSON.parse(c.args[1].body).some((b) => !b.deleted && b.title === "V"),
@@ -1154,7 +1158,7 @@ describe("Background Module", () => {
         remote: both,
       });
 
-      await syncAllBookmarks(config.url, config.username, config.password, true);
+      await syncAllBookmarks(config, true);
 
       expect(putCalls(), "nothing to write").to.be.empty;
       const saved = browser.storage.local.set.getCalls().filter((c) => "lastSyncedState" in c.args[0]);
@@ -1168,7 +1172,7 @@ describe("Background Module", () => {
       browser.storage.local.get.resolves({ lastSyncedState: baseline, tombstones: [tombstoneZ] });
       global.fetch.resetHistory();
 
-      await syncAllBookmarks(config.url, config.username, config.password, true);
+      await syncAllBookmarks(config, true);
 
       expect(browser.bookmarks.create.called, "Z not brought back").to.be.false;
       const written = JSON.parse(putCalls()[0].args[1].body);
@@ -1199,7 +1203,7 @@ describe("Background Module", () => {
       });
 
       for (let i = 0; i < 2; i++) {
-        await syncAllBookmarks(config.url, config.username, config.password, true);
+        await syncAllBookmarks(config, true);
       }
 
       expect(putCalls()).to.be.empty;
@@ -1214,7 +1218,7 @@ describe("Background Module", () => {
       const log = sinon.stub(console, "log");
 
       try {
-        await syncAllBookmarks(config.url, config.username, config.password, true);
+        await syncAllBookmarks(config, true);
       } finally {
         log.restore();
       }
@@ -1232,7 +1236,7 @@ describe("Background Module", () => {
         remote: [...base, entry("Z", 1)],
       });
 
-      await syncAllBookmarks(config.url, config.username, config.password, true);
+      await syncAllBookmarks(config, true);
 
       expect(browser.tabs.create.called, "no confirmation tab").to.be.false;
       expect(browser.notifications.create.called, "no notification").to.be.false;
@@ -1251,7 +1255,7 @@ describe("Background Module", () => {
         remote: [root, toolbar, tomb(entry("X", 0))],
       });
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(browser.tabs.create.calledOnce, "confirmation tab").to.be.true;
       expect(browser.bookmarks.remove.called, "nothing deleted yet").to.be.false;
@@ -1267,7 +1271,7 @@ describe("Background Module", () => {
         confirmMode: "always",
       });
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(browser.tabs.create.calledOnce).to.be.true;
       expect(putCalls()).to.be.empty;
@@ -1524,24 +1528,24 @@ describe("Background Module", () => {
       serve([root, toolbar, { ...entry("X", 0), deleted: true, deletedAt: 1 }]);
       browser.notifications.create.reset();
       browser.notifications.create.resolves();
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
       expect(browser.tabs.create.calledOnce, "the page opened").to.be.true;
       browser.tabs.get.withArgs(1).resolves({ id: 1, url: "mockedURL" });
 
       // The timer finds the same changes
-      await syncAllBookmarks(config.url, config.username, config.password, true);
+      await syncAllBookmarks(config, true);
       expect(browser.notifications.create.called, "none while the page is open").to.be.false;
 
       // The user closed the page: the next one asks again
       browser.tabs.get.withArgs(1).rejects(new Error("no tab"));
-      await syncAllBookmarks(config.url, config.username, config.password, true);
+      await syncAllBookmarks(config, true);
       expect(browser.notifications.create.calledOnce, "a notification once it is closed").to.be.true;
 
       // A page restored after a restart shows no changes: it does not count
       const onMessage = browser.runtime.onMessage.addListener.lastCall.args[0];
-      await onMessage({ action: ACTIONS.CANCEL }, {});
+      await onMessage({ command: "cancel" }, {});
       browser.tabs.query.resolves([{ id: 5, url: "mockedURL" }]);
-      await syncAllBookmarks(config.url, config.username, config.password, true);
+      await syncAllBookmarks(config, true);
       expect(browser.notifications.create.calledTwice, "a notification despite the restored page").to.be.true;
     });
 
@@ -1551,7 +1555,7 @@ describe("Background Module", () => {
       ]);
       serve([root, toolbar, { ...entry("X", 0), deleted: true, deletedAt: 1 }]);
       const onMessage = browser.runtime.onMessage.addListener.lastCall.args[0];
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       const data = await onMessage({ command: "getConfirmationData" }, {});
 
@@ -1570,7 +1574,7 @@ describe("Background Module", () => {
         return { id: props.title.toLowerCase(), ...props };
       });
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(browser.bookmarks.create.calledOnce, "Z not added after the change").to.be.true;
       expect(putCalls(), "nothing written").to.be.empty;
@@ -1584,7 +1588,7 @@ describe("Background Module", () => {
       pushY();
       serve(base, (n) => n === 2 && userChange("y", {}));
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(putCalls(), "nothing written").to.be.empty;
       expect(savedBaseline(), "baseline kept").to.be.false;
@@ -1599,20 +1603,21 @@ describe("Background Module", () => {
       browser.storage.local.get.resolves({ lastSyncedState: other, tombstones: [] });
       serve(base, (n) => n === 1 && userChange("x", {}));
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(putCalls()).to.be.empty;
       expect(savedBaseline(), "baseline kept").to.be.false;
     });
 
-    it("a change during the write keeps the old baseline", async () => {
+    it("a change during the write counts against what was written", async () => {
       pushY();
       serve(base, (n) => n === 3 && userChange("y", {}));
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(putCalls(), "the write had started").to.have.lengthOf(1);
-      expect(savedBaseline(), "baseline kept").to.be.false;
+      const baselines = browser.storage.local.set.getCalls().filter((c) => "lastSyncedState" in c.args[0]);
+      expect(baselines.pop().args[0].lastSyncedState.map((b) => b.title), "what was written").to.include("Y");
     });
 
     it("a sync does not start while bookmark changes still wait to be recorded", async () => {
@@ -1626,7 +1631,7 @@ describe("Background Module", () => {
       const recording = userChange("slow", { title: "Slow" });
 
       try {
-        await syncAllBookmarks(config.url, config.username, config.password, false);
+        await syncAllBookmarks(config, false);
         expect(getCalls(), "WebDAV not even read").to.be.empty;
         expect(messages().pop()).to.equal("Recording bookmark changes, the sync follows");
       } finally {
@@ -1647,7 +1652,7 @@ describe("Background Module", () => {
       browser.bookmarks.create.rejects(new Error("parentGuid must be a folder"));
       serve([...base, entry("Z", 1)]);
 
-      const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+      const result = await syncAllBookmarks(config, false);
 
       expect(result.success).to.be.false;
       expect(putCalls(), "nothing written").to.be.empty;
@@ -1671,7 +1676,7 @@ describe("Background Module", () => {
       pushY();
       global.fetch.rejects(new TypeError("NetworkError when attempting to fetch resource."));
 
-      const result = await syncAllBookmarks(config.url, config.username, config.password, true);
+      const result = await syncAllBookmarks(config, true);
 
       expect(result.success).to.be.false;
       expect(messages().some((m) => m.startsWith("Last sync"))).to.be.false;
@@ -1684,7 +1689,7 @@ describe("Background Module", () => {
       pushY();
       serve(base);
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(statusSets().pop().args[0].syncFailed).to.be.false;
       expect(browser.browserAction.setBadgeText.lastCall.args[0]).to.deep.equal({ text: "" });
@@ -1717,7 +1722,7 @@ describe("Background Module", () => {
       });
 
       it("its own changes do not count as changes of the user's", async () => {
-        const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+        const result = await syncAllBookmarks(config, false);
 
         expect(result.success).to.be.true;
         expect(browser.bookmarks.create.calledOnce).to.be.true;
@@ -1736,7 +1741,7 @@ describe("Background Module", () => {
           });
         };
 
-        await syncAllBookmarks(config.url, config.username, config.password, false);
+        await syncAllBookmarks(config, false);
         await recording;
 
         expect(putCalls(), "nothing written").to.be.empty;
@@ -1769,7 +1774,7 @@ describe("Background Module", () => {
           });
         };
 
-        await syncAllBookmarks(config.url, config.username, config.password, false);
+        await syncAllBookmarks(config, false);
         await recording;
 
         expect(browser.bookmarks.create.getCalls().map((c) => c.args[0].title)).to.deep.equal(["Z"]);
@@ -1789,7 +1794,7 @@ describe("Background Module", () => {
           throw new Error("parentGuid must be a folder");
         });
 
-        const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+        const result = await syncAllBookmarks(config, false);
         await recording;
 
         expect(result.success).to.be.true;
@@ -1934,14 +1939,14 @@ describe("Background Module", () => {
       const shown = await onMessage({ command: "getConfirmationData" }, {});
       await showPage(); // a newer sync replaces the changes before the click
 
-      const result = await onMessage({ action: "Sync", id: shown.id }, { tab: { id: 7 } });
+      const result = await onMessage({ command: "proceed", id: shown.id }, { tab: { id: 7 } });
 
       expect(result).to.include({ success: false, resynced: true });
       expect(putCalls(), "nothing applied").to.be.empty;
       expect(browser.tabs.reload.calledWith(7), "page shows the newer ones").to.be.true;
 
       const current = await onMessage({ command: "getConfirmationData" }, {});
-      const applied = await onMessage({ action: "Sync", id: current.id }, { tab: { id: 7 } });
+      const applied = await onMessage({ command: "proceed", id: current.id }, { tab: { id: 7 } });
       expect(applied.success).to.be.true;
       expect(putCalls()).to.have.lengthOf(1);
     });
@@ -1954,7 +1959,7 @@ describe("Background Module", () => {
       browser.tabs.remove.resetHistory();
       browser.tabs.update.resetHistory();
 
-      await syncAllBookmarks(config.url, config.username, config.password, true);
+      await syncAllBookmarks(config, true);
 
       expect(browser.tabs.remove.calledWith(1), "page closed").to.be.true;
       expect(browser.tabs.update.called, "stays on the tab the user is on").to.be.false;
@@ -2109,7 +2114,7 @@ describe("Background Module", () => {
       const oldTombstone = { ...tomb({ title: "Old", url: "http://old.com", path: ["Lesezeichen-Symbolleiste"], index: 3 }) };
       setup({ baseline: german, remote: [...german, oldTombstone] });
 
-      const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+      const result = await syncAllBookmarks(config, false);
 
       expect(result.success).to.be.true;
       expect(browser.tabs.create.called, "nothing to confirm").to.be.false;
@@ -2126,7 +2131,7 @@ describe("Background Module", () => {
       const z = { title: "Z", index: 1, path: ["Bookmarks Toolbar"], url: "http://z.com" };
       setup({ baseline: english, remote: [...english, z] });
 
-      const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+      const result = await syncAllBookmarks(config, false);
 
       expect(result.success).to.be.true;
       expect(browser.bookmarks.create.calledOnce).to.be.true;
@@ -2144,7 +2149,7 @@ describe("Background Module", () => {
         germanTree({ id: "y", title: "Y", url: "http://y.com", index: 1 }),
       );
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       const written = JSON.parse(putCalls()[0].args[1].body);
       expect(written).to.deep.include({ title: "Y", index: 1, path: ["Bookmarks Toolbar"], url: "http://y.com" });
@@ -2232,7 +2237,7 @@ describe("Background Module", () => {
       // take turns rewriting it.
       setup({ localTree: tree(), baseline: stateWithRootsAt(2, 3), remote: stateWithRootsAt(5, 6) });
 
-      const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+      const result = await syncAllBookmarks(config, false);
 
       expect(result.success).to.be.true;
       expect(browser.bookmarks.move.called, "no root folder moved").to.be.false;
@@ -2243,7 +2248,7 @@ describe("Background Module", () => {
       const z = { title: "Z", index: 1, path: ["Bookmarks Toolbar"], url: "http://z.com" };
       setup({ localTree: tree(), baseline: stateWithRootsAt(3, 4), remote: stateWithRootsAt(5, 6, z) });
 
-      const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+      const result = await syncAllBookmarks(config, false);
 
       expect(result.success, JSON.stringify(result)).to.be.true;
       expect(browser.bookmarks.create.calledWithMatch({ title: "Z" })).to.be.true;
@@ -2262,7 +2267,7 @@ describe("Background Module", () => {
       );
       setup({ localTree: tree(untitled, y), baseline: oldFile, remote: oldFile });
 
-      const result = await syncAllBookmarks(config.url, config.username, config.password, false);
+      const result = await syncAllBookmarks(config, false);
 
       expect(result.success, JSON.stringify(result)).to.be.true;
       expect(statusSets().pop().args[0].syncFailed).to.be.false;
@@ -2284,6 +2289,8 @@ describe("Background Module", () => {
     let store;
     let file;
     let failPut;
+    let loseAnswer;
+    let duringPut;
     const puts = [];
 
     beforeEach(() => {
@@ -2305,13 +2312,17 @@ describe("Background Module", () => {
       browser.tabs.update.resolves();
       browser.tabs.remove.resolves();
       failPut = false;
+      loseAnswer = false;
       file = undefined;
       puts.length = 0;
+      duringPut = async () => {};
       global.fetch.callsFake(async (url, options) => {
         if (options && options.method === "PUT") {
+          await duringPut();
           if (failPut) return { ok: false, status: 500 };
           file = JSON.parse(options.body);
           puts.push(file);
+          if (loseAnswer) throw new TypeError("NetworkError when attempting to fetch resource.");
           return { ok: true, status: 201 };
         }
         if (file === undefined) return { ok: false, status: 404 };
@@ -2324,13 +2335,154 @@ describe("Background Module", () => {
       await initializeBaseline();
       expect(store.baselineAgreedWith).to.equal(null);
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
       expect(puts, "no file yet: written").to.have.lengthOf(1);
       expect(store.baselineAgreedWith).to.equal(config.url);
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
       expect(puts, "nothing to do").to.have.lengthOf(1);
       expect(store.baselineAgreedWith).to.equal(config.url);
+    });
+
+    it("a bookmark the user moves while the sync writes it to WebDAV does not come back at its old place", async () => {
+      // Fake timers: the sync that the move schedules does not run by itself
+      const clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const fake = fakeBookmarks({
+          toolbar_____: [
+            { title: "X", url: "https://X.ex/" },
+            { title: "Y", url: "https://Y.ex/" },
+          ],
+        }).install(browser.bookmarks);
+        await loadIdMap();
+        // Y is new here: the sync pushes it
+        const synced = (await getLocalBookmarksSnapshot()).filter((b) => b.title !== "Y");
+        store.lastSyncedState = synced;
+        store.baselineAgreedWith = config.url;
+        store.tombstones = [];
+        file = synced;
+
+        const onMoved = queueBookmarkEvent("moved");
+        const y = fake.idAt(TB, "Y");
+        let recording;
+        duringPut = async () => {
+          duringPut = async () => {};
+          await fake.api.move(y, { parentId: "unfiled_____" });
+          recording = onMoved(y, { parentId: "unfiled_____", oldParentId: "toolbar_____", index: 0, oldIndex: 1 });
+        };
+        await syncAllBookmarks(config, false);
+        expect(file.filter((b) => b.url).map((b) => b.title), "Y pushed").to.deep.equal(["X", "Y"]);
+        await recording;
+
+        await syncAllBookmarks(config, false);
+        expect(fake.titles(TB)).to.deep.equal(["X"]);
+        expect(fake.titles("Other Bookmarks")).to.deep.equal(["Y"]);
+        const active = file.filter((b) => b.url && !b.deleted).map((b) => `${b.path.join("/")}/${b.title}`);
+        expect(active).to.deep.equal([`${TB}/X`, "Other Bookmarks/Y"]);
+      } finally {
+        clock.restore();
+      }
+    });
+
+    it("a bookmark pushed by a write whose answer got lost stays deleted when the user deletes it", async () => {
+      const clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const fake = fakeBookmarks({
+          toolbar_____: [
+            { title: "X", url: "https://X.ex/" },
+            { title: "Z", url: "https://Z.ex/" },
+          ],
+        }).install(browser.bookmarks);
+        await loadIdMap();
+        // Z is new here: the sync pushes it, WebDAV stores it, the answer is lost
+        const synced = (await getLocalBookmarksSnapshot()).filter((b) => b.title !== "Z");
+        store.lastSyncedState = synced;
+        store.baselineAgreedWith = config.url;
+        store.tombstones = [];
+        file = synced;
+        loseAnswer = true;
+        const result = await syncAllBookmarks(config, false);
+        loseAnswer = false;
+        expect(result.success, "stored, so written").to.be.true;
+
+        // The user deletes Z before the next sync
+        const z = fake.idAt(TB, "Z");
+        await fake.api.remove(z);
+        await queueBookmarkEvent("removed")(z, {
+          parentId: "toolbar_____",
+          index: 1,
+          node: { id: z, title: "Z", url: "https://Z.ex/", type: "bookmark" },
+        });
+        await syncAllBookmarks(config, false);
+
+        expect(fake.titles(TB)).to.deep.equal(["X"]);
+        expect(file.filter((b) => b.url && !b.deleted).map((b) => b.title)).to.deep.equal(["X"]);
+      } finally {
+        clock.restore();
+      }
+    });
+
+    describe("messages from the pages", () => {
+      const PAGE = "moz-extension://id/confirmation/confirmation.html";
+      let onMessage;
+
+      beforeEach(() => {
+        browser.storage.sync.get.resolves({ webdavUrl: config.url, webdavUsername: "u", webdavPassword: "p" });
+        browser.notifications.create.resolves();
+        onMessage = browser.runtime.onMessage.addListener.lastCall.args[0];
+      });
+
+      it("the popup's sync waits for what is queued before it and asks in a tab", async () => {
+        fakeBookmarks({ toolbar_____: [{ title: "X", url: "https://X.ex/" }] }).install(browser.bookmarks);
+        const here = await getLocalBookmarksSnapshot();
+        store.lastSyncedState = here;
+        store.baselineAgreedWith = config.url;
+        store.tombstones = [];
+        // Another machine deleted X: removing it here asks first
+        file = [...here.filter((b) => !b.url), { ...site("X", 0), deleted: true, deletedAt: 1 }];
+
+        const tabs = browser.tabs.create.callCount;
+        const notifications = browser.notifications.create.callCount;
+        let release;
+        const before = runExclusive(() => new Promise((resolve) => (release = resolve)));
+        const answer = onMessage({ command: "syncAllBookmarks" }, {});
+        const reads = global.fetch.callCount;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(global.fetch.callCount, "waits its turn").to.equal(reads);
+        release();
+        await before;
+
+        expect((await answer).success).to.be.true;
+        expect(browser.tabs.create.callCount - tabs, "asks in a tab").to.equal(1);
+        expect(browser.notifications.create.callCount).to.equal(notifications);
+      });
+
+      it("push as master, clearing tombstones by age and the debug logs answer the options page", async () => {
+        fakeBookmarks({ toolbar_____: [{ title: "X", url: "https://X.ex/" }] }).install(browser.bookmarks);
+        const day = 24 * 60 * 60 * 1000;
+        store.tombstones = [
+          { ...site("Old", 0), deleted: true, deletedAt: Date.now() - 40 * day },
+          { ...site("New", 1), deleted: true, deletedAt: Date.now() },
+        ];
+        store.debugLogs = [{ timestamp: "t" }];
+
+        const pushed = await onMessage({ command: "forcePushLocal" }, {});
+        expect(pushed.success).to.be.true;
+        expect(puts).to.have.lengthOf(1);
+        expect(file.filter((b) => b.deleted).map((b) => b.title)).to.have.members(["Old", "New"]);
+
+        const cleared = await onMessage({ command: "clearRemoteTombstones", maxAgeDays: 30 }, {});
+        expect(cleared).to.include({ success: true, clearedLocal: 1, clearedRemote: 1 });
+        expect(await onMessage({ command: "getDebugLogs" }, {})).to.deep.equal([{ timestamp: "t" }]);
+        expect(await onMessage({ command: "unknown" }, {})).to.equal(undefined);
+      });
+
+      it("Cancel on a page restored after a restart closes that tab", async () => {
+        await onMessage({ command: "cancel" }, {});
+        browser.tabs.get.withArgs(9).resolves({ id: 9, url: PAGE });
+        await onMessage({ command: "cancel" }, { tab: { id: 9 } });
+        expect(browser.tabs.remove.calledWith(9)).to.be.true;
+      });
     });
 
     it("a bookmark pulled by a sync whose write failed is deleted, not pushed back, when another machine deletes it", async () => {
@@ -2343,14 +2495,14 @@ describe("Background Module", () => {
 
       // This machine pulls Y, but WebDAV refuses the write
       failPut = true;
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
       expect(fake.titles(TB)).to.deep.equal(["X", "Y"]);
       expect(store.syncFailed).to.be.true;
 
       // The other machine deletes Y
       file = [...here, { ...site("Y", 1), deleted: true, deletedAt: 1 }];
       failPut = false;
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       const pushedBack = puts.some((written) => written.some((b) => !b.deleted && b.title === "Y"));
       expect(pushedBack, "Y not pushed back").to.be.false;
@@ -2374,7 +2526,7 @@ describe("Background Module", () => {
       file = [...here.filter((b) => !b.url), ...["c", "a", "x", "b", "d"].map((t, i) => site(t, i))];
       failPut = true;
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(fake.titles(TB)).to.deep.equal(["c", "a", "x", "b", "d"]);
       const baseline = store.lastSyncedState.filter((b) => b.url).sort((p, q) => p.index - q.index);
@@ -2395,12 +2547,12 @@ describe("Background Module", () => {
         ...[...titles].sort().map((t, i) => site(t, i)),
       ];
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(fake.titles(TB)).to.deep.equal(["ant", "bee", "cat", "dog"]);
       expect(store.message).to.include("applied automatically");
       puts.length = 0;
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
       expect(puts, "the next sync finds nothing to do").to.be.empty;
     });
 
@@ -2436,7 +2588,7 @@ describe("Background Module", () => {
         { title: "MDN", url: "https://mdn.dev/", path: dev, index: 1 },
       ];
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(fake.titles(TB), "nothing follows WebDAV into Dev").to.deep.equal(["GitHub", "Work"]);
       expect(fake.titles(TB, "Work")).to.deep.equal(["MDN"]);
@@ -2475,7 +2627,7 @@ describe("Background Module", () => {
       // Another machine has old, and deleted gone
       file = [...here.filter((b) => !b.url), site("old", 0), { ...site("gone", 1), deleted: true, deletedAt: 1 }];
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
       expect(browser.tabs.create.called, "removing gone here is confirmed first").to.be.true;
       await handleSync(config);
 
@@ -2508,7 +2660,7 @@ describe("Background Module", () => {
       store.tombstones = [];
       file = [...here.filter((b) => !b.url), { ...site("gone", 0), deleted: true, deletedAt: 1 }];
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
 
       expect(browser.tabs.create.called, "removing gone is confirmed first").to.be.true;
       expect(store.baselineAgreedWith).to.equal(null);
@@ -2522,14 +2674,14 @@ describe("Background Module", () => {
       file = here;
       browser.bookmarks.getTree.resetHistory();
 
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
       expect(browser.bookmarks.getTree.callCount, "nothing to do").to.equal(1);
 
       // Another machine added b. Read for the merge, before applying, before
       // ordering and for what is written.
       file = [...here, site("b", 1)];
       browser.bookmarks.getTree.resetHistory();
-      await syncAllBookmarks(config.url, config.username, config.password, false);
+      await syncAllBookmarks(config, false);
       expect(fake.titles(TB)).to.deep.equal(["a", "b"]);
       expect(browser.bookmarks.getTree.callCount, "applied").to.equal(4);
     });

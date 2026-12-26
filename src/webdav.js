@@ -21,28 +21,30 @@ function basicAuthorization(username, password) {
   return "Basic " + btoa(String.fromCharCode(...bytes));
 }
 
-/** fetch() options that make the request give up after WEBDAV_TIMEOUT_MS. */
-function withTimeout(options) {
-  return { ...options, signal: AbortSignal.timeout(WEBDAV_TIMEOUT_MS) };
-}
-
-/** Turn the abort from withTimeout into an error that says what happened. */
-function describeTimeout(error) {
-  if (error && error.name === "TimeoutError") {
-    return new Error(
-      `WebDAV server did not answer within ${WEBDAV_TIMEOUT_MS / 1000} seconds`,
-    );
+/**
+ * A request to the WebDAV server of `config` ({ url, username, password }):
+ * without cookies, and given up after WEBDAV_TIMEOUT_MS with an error that
+ * says so. `read` gets the response, within the same time limit.
+ */
+async function webdavRequest(config, url, options, read = (response) => response) {
+  const headers = new Headers(options.headers);
+  headers.set("Authorization", basicAuthorization(config.username, config.password));
+  try {
+    const response = await fetch(url, {
+      ...options,
+      headers,
+      credentials: "omit",
+      signal: AbortSignal.timeout(WEBDAV_TIMEOUT_MS),
+    });
+    return await read(response);
+  } catch (error) {
+    if (error && error.name === "TimeoutError") {
+      throw new Error(
+        `WebDAV server did not answer within ${WEBDAV_TIMEOUT_MS / 1000} seconds`,
+      );
+    }
+    throw error;
   }
-  return error;
-}
-
-function createWebDAVHeaders(username, password, isWrite = false) {
-  const headers = new Headers();
-  headers.set("Authorization", basicAuthorization(username, password));
-  if (isWrite) {
-    headers.set("Content-Type", "application/json");
-  }
-  return headers;
 }
 
 function addCacheBuster(url) {
@@ -50,40 +52,40 @@ function addCacheBuster(url) {
   return url.includes("?") ? `${url}&${cacheBuster}` : `${url}?${cacheBuster}`;
 }
 
-async function fetchWebDAV(url, username, password) {
-  if (!url) {
-    console.warn("fetchWebDAV: No URL configured");
-    return null;
+/**
+ * Read the file. Only a missing or empty file means "no remote state yet"
+ * (null). Anything else - network failure, auth or server error, content that
+ * is not a bookmark list - throws: callers treat null as an empty remote and
+ * would overwrite it with the local bookmarks, dropping every tombstone.
+ * @returns {Promise<{data: Array|null, unchanged: Object}>} `unchanged`: the
+ *   headers that let a write succeed only if the file is still this version
+ *   (If-Match with its ETag, If-None-Match for a missing file); none if the
+ *   server gives no usable ETag
+ */
+async function readWebDAV(config) {
+  if (!config.url) {
+    console.warn("No WebDAV URL configured");
+    return { data: null, unchanged: {} };
   }
-
-  const headers = createWebDAVHeaders(username, password);
-
-  // Only a missing or empty file means "no remote state yet" (null). Anything
-  // else - network failure, auth or server error, content that is not a
-  // bookmark list - throws: callers treat null as an empty remote and would
-  // overwrite it with the local bookmarks, dropping every tombstone.
-  let text;
-  try {
-    const response = await fetch(
-      addCacheBuster(url),
-      withTimeout({ headers, credentials: "omit" }),
-    );
-
-    if (response.status === 404) {
-      return null;
-    }
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
-    }
-
-    // The timeout also covers reading the body
-    text = await response.text();
-  } catch (error) {
-    throw describeTimeout(error);
-  }
-
+  const { text, unchanged } = await webdavRequest(
+    config,
+    addCacheBuster(config.url),
+    {},
+    async (response) => {
+      if (response.status === 404) {
+        return { text: "", unchanged: { "If-None-Match": "*" } };
+      }
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      const etag = response.headers?.get("ETag");
+      return {
+        text: await response.text(),
+        // A weak ETag never matches If-Match
+        unchanged: etag && !etag.startsWith("W/") ? { "If-Match": etag } : {},
+      };
+    },
+  );
   if (!text || text.trim() === "") {
-    return null;
+    return { data: null, unchanged };
   }
 
   let data;
@@ -95,50 +97,63 @@ async function fetchWebDAV(url, username, password) {
   if (!Array.isArray(data)) {
     throw new Error("Remote file is not a bookmark list (expected a JSON array)");
   }
-  return data;
+  return { data, unchanged };
 }
 
-async function updateWebDAV(url, username, password, bookmarks) {
-  const headers = createWebDAVHeaders(username, password, true);
+/** Read the file: its bookmarks and tombstones, null if missing or empty. */
+async function fetchWebDAV(config) {
+  return (await readWebDAV(config)).data;
+}
 
+/**
+ * Write the file.
+ * @param {Object} [conditions] - Headers that make the server refuse the
+ *   write (412) unless the file is still the version read (readWebDAV)
+ * @returns {Promise<boolean>} false if the server refused it for `conditions`
+ * @throws {Error} if the write failed. Not when the server stored it and only
+ *   its answer got lost (a timeout, a dropped connection, a proxy error): the
+ *   file holds what was sent then, and it counts as written.
+ */
+async function updateWebDAV(config, bookmarks, conditions = {}) {
   let response;
   try {
-    response = await fetch(
-      url,
-      withTimeout({
-        method: "PUT",
-        headers,
-        credentials: "omit",
-        body: JSON.stringify(bookmarks, null, 2),
-      }),
-    );
+    response = await webdavRequest(config, config.url, {
+      method: "PUT",
+      headers: { ...conditions, "Content-Type": "application/json" },
+      body: JSON.stringify(bookmarks, null, 2),
+    });
   } catch (error) {
-    throw describeTimeout(error);
+    if (await holdsAlready(config, bookmarks)) return true;
+    throw error;
   }
-
+  if (response.status === 412 && Object.keys(conditions).length > 0) return false;
   if (!response.ok) {
+    if (await holdsAlready(config, bookmarks)) return true;
     throw new Error(`HTTP error! status: ${response.status}`);
+  }
+  return true;
+}
+
+/** Does the file hold `bookmarks`? False if it cannot be read. */
+async function holdsAlready(config, bookmarks) {
+  try {
+    return await isRemoteUnchanged(config, bookmarks);
+  } catch (error) {
+    return false;
   }
 }
 
 /**
- * Does the folder of the file at `url` exist? Worth asking when the file is
- * missing: the first sync creates the file, but not the folder.
+ * Does the folder of the file exist? Worth asking when the file is missing:
+ * the first sync creates the file, but not the folder.
  * @returns {Promise<boolean|null>} null if the server does not tell (it does
  *   not allow PROPFIND, or answers something else)
  */
-async function webdavFolderExists(url, username, password) {
-  const headers = createWebDAVHeaders(username, password);
-  headers.set("Depth", "0");
-  let response;
-  try {
-    response = await fetch(
-      new URL(".", url).href,
-      withTimeout({ method: "PROPFIND", headers, credentials: "omit" }),
-    );
-  } catch (error) {
-    throw describeTimeout(error);
-  }
+async function webdavFolderExists(config) {
+  const response = await webdavRequest(config, new URL(".", config.url).href, {
+    method: "PROPFIND",
+    headers: { Depth: "0" },
+  });
   if (response.status === 207 || response.ok) return true;
   if (response.status === 404) return false;
   return null;
@@ -160,9 +175,13 @@ function createRemoteChangedError() {
  * Does the remote file still hold `expected` (a previous fetchWebDAV result)?
  * Compares content, so it works on every WebDAV server.
  */
-async function isRemoteUnchanged(url, username, password, expected) {
-  const current = await fetchWebDAV(url, username, password);
-  return JSON.stringify(current) === JSON.stringify(expected ?? null);
+async function isRemoteUnchanged(config, expected) {
+  return sameContent(await fetchWebDAV(config), expected);
+}
+
+/** Do two file contents (fetchWebDAV, null: none) hold the same? */
+function sameContent(a, b) {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 }
 
 /**
@@ -172,24 +191,25 @@ async function isRemoteUnchanged(url, username, password, expected) {
  * deletions back.
  *
  * The check re-reads the file and compares content, which works on every
- * WebDAV server. It narrows the race to the moment between this read and the
- * write; it does not close it the way an If-Match header would.
+ * WebDAV server. The write then goes through only if the file is still the
+ * version read (If-Match), which closes the moment between the two on servers
+ * with ETags. If the server refuses it while the file still holds what was
+ * read, it handles versions badly; the write goes ahead without.
  *
  * @param {Array|null} expected - The remote state as returned by fetchWebDAV
  *   when the caller read it (null if the file was missing or empty)
  * @throws {Error} with `remoteChanged: true` if the file changed; nothing is written
  */
-async function updateWebDAVIfUnchanged(
-  url,
-  username,
-  password,
-  bookmarks,
-  expected,
-) {
-  if (!(await isRemoteUnchanged(url, username, password, expected))) {
+async function updateWebDAVIfUnchanged(config, bookmarks, expected) {
+  const { data, unchanged } = await readWebDAV(config);
+  if (!sameContent(data, expected)) {
     throw createRemoteChangedError();
   }
-  await updateWebDAV(url, username, password, bookmarks);
+  if (await updateWebDAV(config, bookmarks, unchanged)) return;
+  if (!(await isRemoteUnchanged(config, expected))) {
+    throw createRemoteChangedError();
+  }
+  await updateWebDAV(config, bookmarks);
 }
 
 async function loadConfig() {
@@ -222,10 +242,8 @@ async function loadConfig() {
 ({
   WEBDAV_TIMEOUT_MS,
   basicAuthorization,
-  withTimeout,
-  describeTimeout,
-  createWebDAVHeaders,
   addCacheBuster,
+  readWebDAV,
   fetchWebDAV,
   webdavFolderExists,
   updateWebDAV,
