@@ -10,6 +10,7 @@ const {
   addLocalTombstones,
   getLastSyncedState,
   saveLastSyncedState,
+  isBaselineAgreed,
   saveDebugLog,
   getDebugLogs,
 } = mod;
@@ -104,13 +105,29 @@ describe("Storage Module", () => {
   });
 
   describe("saveLastSyncedState()", () => {
-    it("saves the state", async () => {
+    it("saves the state, as agreed with WebDAV unless told otherwise", async () => {
       await saveLastSyncedState([{ title: "X" }]);
+      await saveLastSyncedState([{ title: "Y" }], { agreed: false });
 
-      expect(browser.storage.local.set.calledOnce).to.be.true;
       expect(browser.storage.local.set.firstCall.args[0]).to.deep.equal({
         lastSyncedState: [{ title: "X" }],
+        baselineAgreed: true,
       });
+      expect(browser.storage.local.set.secondCall.args[0]).to.deep.equal({
+        lastSyncedState: [{ title: "Y" }],
+        baselineAgreed: false,
+      });
+    });
+  });
+
+  describe("isBaselineAgreed()", () => {
+    it("is true only once a sync agreed on the baseline", async () => {
+      browser.storage.local.get.resolves({ baselineAgreed: true });
+      expect(await isBaselineAgreed()).to.be.true;
+      browser.storage.local.get.resolves({ baselineAgreed: false });
+      expect(await isBaselineAgreed()).to.be.false;
+      browser.storage.local.get.resolves({});
+      expect(await isBaselineAgreed(), "saved by an earlier version").to.be.false;
     });
   });
 

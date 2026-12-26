@@ -284,6 +284,19 @@ Machine B: Syncs (X is deleted there too), then adds X again
            X stays and is pushed to WebDAV; its tombstone is removed
 ```
 
+#### A Machine Joins
+
+The first sync of a machine (a new one, after reinstalling the extension, or when WebDAV is set up after installing) has no state it agreed on with WebDAV. It adds what only WebDAV has and pushes what only this machine has, also where WebDAV has the same bookmark in another folder: nothing moves or disappears because WebDAV has it elsewhere.
+
+```
+WebDAV:      Bookmarks Menu/Dev: GitHub, MDN        (from machine A)
+Machine B:   Bookmarks Toolbar: GitHub, Work/MDN    (its first sync)
+                     ↓
+Result:      both places, on both machines
+```
+
+WebDAV's tombstones still delete what they name, and what you deleted on the machine before its first sync is deleted on WebDAV. Remove the copies you do not want afterwards; the removal syncs like any other.
+
 ### Multi-Machine Sync Scenarios
 
 The 3-way algorithm handles 3+ machines correctly:

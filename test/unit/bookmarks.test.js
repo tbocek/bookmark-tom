@@ -46,18 +46,23 @@ describe("Bookmarks Module", () => {
     browser.bookmarks.create.resolves({ id: "new1" });
     browser.bookmarks.remove.resolves();
     browser.bookmarks.move.resolves();
-    // The children of a folder in whatever tree the test serves
+    // A node, with its parent, in whatever tree the test serves
+    const find = (nodes, id, parentId) => {
+      for (const n of nodes || []) {
+        if (n.id === id) return { ...n, parentId };
+        const inside = find(n.children, id, n.id);
+        if (inside) return inside;
+      }
+      return null;
+    };
     browser.bookmarks.getChildren.callsFake(async (id) => {
-      const find = (nodes) => {
-        for (const n of nodes || []) {
-          if (n.id === id) return n;
-          const inside = find(n.children);
-          if (inside) return inside;
-        }
-        return null;
-      };
-      const folder = find(await browser.bookmarks.getTree());
+      const folder = find(await browser.bookmarks.getTree(), id);
       return ((folder && folder.children) || []).map((c) => ({ ...c, parentId: id }));
+    });
+    browser.bookmarks.get.callsFake(async (id) => {
+      const node = find(await browser.bookmarks.getTree(), id);
+      if (!node) throw new Error("Bookmark not found");
+      return [node];
     });
   });
 
@@ -329,6 +334,36 @@ describe("Bookmarks Module", () => {
       await modifyLocalBookmarks(deletions, []);
 
       expect(deleteOrder).to.deep.equal(["bookmark", "folder"]);
+    });
+
+    it("does not delete a bookmark the user just moved elsewhere: its event has not arrived yet", async () => {
+      toolbar(
+        { id: "f1", title: "F1", children: [{ id: "x", title: "X", url: "http://x.com" }] },
+        { id: "f2", title: "F2", children: [] },
+      );
+      // Firefox has it in F2 already; the id map still has it in F1
+      browser.bookmarks.get.withArgs("x").resolves([{ id: "x", title: "X", url: "http://x.com", parentId: "f2" }]);
+      const done = { deletions: [], insertions: [] };
+
+      const failures = await modifyLocalBookmarks(
+        [{ title: "X", url: "http://x.com", path: ["Toolbar", "F1"], index: 0 }],
+        [],
+        { done },
+      );
+
+      expect(browser.bookmarks.remove.called, "left where the user put it").to.be.false;
+      expect(failures).to.be.empty;
+      expect(done.deletions, "not recorded as made").to.be.empty;
+    });
+
+    it("a bookmark the user just removed is no failure", async () => {
+      toolbar({ id: "x", title: "X", url: "http://x.com" });
+      browser.bookmarks.get.withArgs("x").rejects(new Error("Bookmark not found"));
+
+      const failures = await modifyLocalBookmarks([{ title: "X", url: "http://x.com", path: ["Toolbar"], index: 0 }], []);
+
+      expect(failures).to.be.empty;
+      expect(browser.bookmarks.remove.called).to.be.false;
     });
 
     it("inserts bookmarks at correct parent", async () => {

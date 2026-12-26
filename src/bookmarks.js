@@ -725,14 +725,16 @@ async function modifyLocalBookmarks(
   const { moves, deletions, insertions } = pairMoves(delBookmarks, insBookmarks);
 
   // Bookmarks. Copies are one bookmark to the sync: remove them all. None:
-  // already gone.
+  // already gone. One the user just moved or removed stays as the user left
+  // it; their change stops the sync.
   for (const del of deletions.filter((entry) => entry.url)) {
     if (interrupted()) return failures;
     try {
+      let all = true;
       for (const id of bookmarkIdsAt(del.url, del.title, del.path)) {
-        await ownBookmarks.remove(id);
+        if (!(await removeIfStillIn(id, idMap[id].parentId))) all = false;
       }
-      made(del);
+      if (all) made(del);
     } catch (error) {
       console.error("Error deleting bookmark:", del, error);
       failures.push(applyFailure("delete", del, error));
@@ -793,6 +795,25 @@ async function modifyLocalBookmarks(
   }
 
   return failures;
+}
+
+/**
+ * Remove bookmark `id` if Firefox still has it in folder `parentId`. Right
+ * after the user moved it, its event may not have arrived yet: the id map
+ * and the folder read a moment ago still show the old place, and removing it
+ * there would delete the bookmark the user just put somewhere else.
+ * @returns {Promise<boolean>} false if it is somewhere else now, or gone
+ */
+async function removeIfStillIn(id, parentId) {
+  let node;
+  try {
+    [node] = await browser.bookmarks.get(id);
+  } catch (error) {
+    return false; // gone
+  }
+  if (!node || node.parentId !== parentId) return false;
+  await ownBookmarks.remove(id);
+  return true;
 }
 
 /** Does folder `id` hold a bookmark anywhere inside (separators aside)? */
@@ -914,5 +935,6 @@ async function arrangeFolders(target, interrupted = () => false) {
   pairMoves,
   applyFailure,
   modifyLocalBookmarks,
+  removeIfStillIn,
   arrangeFolders,
 });

@@ -25,6 +25,7 @@ global.canonicalizeRootNames = syncMod.canonicalizeRootNames;
 global.rootFolderIndex = syncMod.rootFolderIndex;
 global.normalizeStoredState = syncMod.normalizeStoredState;
 global.baselineAfterApply = syncMod.baselineAfterApply;
+global.baselineKnownTo = syncMod.baselineKnownTo;
 
 // Load storage.js and make functions global
 const storageMod = loadModule("src/storage.js");
@@ -33,6 +34,7 @@ global.saveLocalTombstones = storageMod.saveLocalTombstones;
 global.addLocalTombstones = storageMod.addLocalTombstones;
 global.getLastSyncedState = storageMod.getLastSyncedState;
 global.saveLastSyncedState = storageMod.saveLastSyncedState;
+global.isBaselineAgreed = storageMod.isBaselineAgreed;
 global.saveDebugLog = storageMod.saveDebugLog;
 global.getDebugLogs = storageMod.getDebugLogs;
 
@@ -60,6 +62,7 @@ global.updateIdMap = bookmarksMod.updateIdMap;
 global.modifyLocalBookmarks = bookmarksMod.modifyLocalBookmarks;
 global.applyFailure = bookmarksMod.applyFailure;
 global.arrangeFolders = bookmarksMod.arrangeFolders;
+global.removeIfStillIn = bookmarksMod.removeIfStillIn;
 global.loadIdMap = bookmarksMod.loadIdMap;
 global.recordBookmarkEvent = bookmarksMod.recordBookmarkEvent;
 global.childKey = bookmarksMod.childKey;
@@ -73,6 +76,7 @@ const {
   runExclusive,
   handleForcePushLocal,
   handleClearTombstones,
+  initializeBaseline,
   handleSync,
   applySync,
   syncAllBookmarks,
@@ -427,6 +431,23 @@ describe("Background Module", () => {
 
       expect(browser.bookmarks.remove.calledOnce).to.be.true;
       expect(browser.bookmarks.remove.firstCall.args[0]).to.equal("bm2");
+    });
+
+    it("leaves a copy the user moved to another folder after the folder was read", async () => {
+      browser.bookmarks.get
+        .withArgs("bm1")
+        .resolves([{ id: "bm1", title: "X", url: "http://x.com", parentId: "toolbar" }]);
+      browser.bookmarks.get
+        .withArgs("bm2")
+        .resolves([{ id: "bm2", title: "X", url: "http://x.com", parentId: "other" }]);
+      browser.bookmarks.getChildren.resolves([
+        { id: "bm1", title: "X", url: "http://x.com" },
+        { id: "bm2", title: "X", url: "http://x.com" },
+      ]);
+
+      await removeDuplicateBookmarks("bm1");
+
+      expect(browser.bookmarks.remove.called).to.be.false;
     });
 
     it("merges duplicate folder children before removing", async () => {
@@ -2363,6 +2384,105 @@ describe("Background Module", () => {
       puts.length = 0;
       await syncAllBookmarks(config.url, config.username, config.password, false);
       expect(puts, "the next sync finds nothing to do").to.be.empty;
+    });
+
+    /**
+     * This machine joins with its own bookmarks: GitHub in the toolbar, MDN in
+     * its own folder Work. Another machine has both in Bookmarks Menu/Dev.
+     */
+    async function joinWithOwnLayout(baselineAtStartup) {
+      const fake = fakeBookmarks({
+        toolbar_____: [
+          { title: "GitHub", url: "https://github.com/" },
+          { title: "Work", children: [{ title: "MDN", url: "https://mdn.dev/" }] },
+        ],
+      }).install(browser.bookmarks);
+      const here = await getLocalBookmarksSnapshot();
+      // Startup takes the baseline from the bookmarks here. Without one (only
+      // the baseline removed), a flag left behind counts for nothing.
+      if (baselineAtStartup) await saveLastSyncedState(here, { agreed: false });
+      else store.baselineAgreed = true;
+      store.tombstones = [];
+      const dev = ["Bookmarks Menu", "Dev"];
+      file = [
+        ...here.filter((b) => !b.url && b.path.length === 0),
+        { title: "Dev", path: ["Bookmarks Menu"], index: 0 },
+        { title: "GitHub", url: "https://github.com/", path: dev, index: 0 },
+        { title: "MDN", url: "https://mdn.dev/", path: dev, index: 1 },
+      ];
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(fake.titles(TB), "nothing follows WebDAV into Dev").to.deep.equal(["GitHub", "Work"]);
+      expect(fake.titles(TB, "Work")).to.deep.equal(["MDN"]);
+      expect(fake.titles("Bookmarks Menu", "Dev")).to.deep.equal(["GitHub", "MDN"]);
+      const written = file.filter((b) => !b.deleted && b.url).map((b) => `${b.path.join("/")}/${b.title}`);
+      expect(written.sort()).to.deep.equal([
+        "Bookmarks Menu/Dev/GitHub",
+        "Bookmarks Menu/Dev/MDN",
+        "Bookmarks Toolbar/GitHub",
+        "Bookmarks Toolbar/Work/MDN",
+      ]);
+      expect(store.baselineAgreed, "agreed from now on").to.be.true;
+    }
+
+    it("a machine that joins keeps its bookmarks where they are and pushes them, also those WebDAV has elsewhere", async () => {
+      await joinWithOwnLayout(true);
+    });
+
+    it("the same without a baseline", async () => {
+      await joinWithOwnLayout(false);
+    });
+
+    it("a machine that joins still deletes what WebDAV has a tombstone for, and pushes what it deleted before", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: ["gone", "mine"].map((t) => ({ title: t, url: `https://${t}.ex/` })),
+      }).install(browser.bookmarks);
+      const here = await getLocalBookmarksSnapshot();
+      const old = site("old", 2);
+      // The baseline startup took still has old, which the user deleted since
+      await saveLastSyncedState([...here, old], { agreed: false });
+      store.tombstones = [{ ...old, deleted: true, deletedAt: 1 }];
+      // Another machine has old, and deleted gone
+      file = [...here.filter((b) => !b.url), site("old", 0), { ...site("gone", 1), deleted: true, deletedAt: 1 }];
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+      expect(browser.tabs.create.called, "removing gone here is confirmed first").to.be.true;
+      await handleSync(config);
+
+      expect(fake.titles(TB)).to.deep.equal(["mine"]);
+      expect(file.filter((b) => !b.deleted && b.url).map((b) => b.title)).to.deep.equal(["mine"]);
+      expect(file.filter((b) => b.deleted).map((b) => b.title).sort()).to.deep.equal(["gone", "old"]);
+    });
+
+    it("startup takes a missing baseline from the bookmarks here, not agreed with WebDAV, and keeps one it has", async () => {
+      fakeBookmarks({ toolbar_____: [{ title: "a", url: "https://a.ex/" }] }).install(browser.bookmarks);
+
+      await initializeBaseline();
+      expect(store.lastSyncedState.filter((b) => b.url).map((b) => b.title)).to.deep.equal(["a"]);
+      expect(store.baselineAgreed).to.be.false;
+
+      const agreed = [{ title: "", path: [] }];
+      store.lastSyncedState = agreed;
+      store.baselineAgreed = true;
+      await initializeBaseline();
+      expect(store.lastSyncedState).to.equal(agreed);
+      expect(store.baselineAgreed).to.be.true;
+    });
+
+    it("a first sync that waits for confirmation leaves the baseline not agreed", async () => {
+      fakeBookmarks({
+        toolbar_____: ["gone", "mine"].map((t) => ({ title: t, url: `https://${t}.ex/` })),
+      }).install(browser.bookmarks);
+      const here = await getLocalBookmarksSnapshot();
+      // Storage cleared: no baseline. Another machine deleted gone.
+      store.tombstones = [];
+      file = [...here.filter((b) => !b.url), { ...site("gone", 0), deleted: true, deletedAt: 1 }];
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(browser.tabs.create.called, "removing gone is confirmed first").to.be.true;
+      expect(store.baselineAgreed).to.be.false;
     });
 
     it("reads the tree once for a sync with nothing to do, four times for one that applies changes", async () => {

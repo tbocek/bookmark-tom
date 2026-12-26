@@ -246,7 +246,8 @@ async function mergeCopies(folderId, keepId = null) {
       }
       grown.add(first);
     }
-    await ownBookmarks.remove(child.id);
+    // Unless the user moved it away meanwhile
+    await removeIfStillIn(child.id, folderId);
   }
   for (const folder of grown) {
     await mergeCopies(folder.id);
@@ -537,18 +538,24 @@ async function syncAllBookmarksOnce(
     await getLastSyncedState(),
     rootNames,
   );
+  let agreed = await isBaselineAgreed();
   // None (storage cleared while Firefox runs): the bookmarks here, as at
-  // startup. What WebDAV lacks is pushed, what only it has is added here, and
-  // its tombstones still remove what they name. Saved now, so that changes
-  // from here on are recorded against it.
+  // startup. Saved now, so that changes from here on are recorded against it.
   if (oldRemoteState.length === 0) {
     oldRemoteState = localBookmarks;
-    await saveLastSyncedState(localBookmarks);
+    agreed = false;
+    await saveLastSyncedState(localBookmarks, { agreed: false });
   }
 
   // Current remote state. `remoteData` stays as read: the checks before each
   // write compare the file with it.
   const currentRemoteState = normalizeStoredState(remoteData, rootNames);
+  // A baseline taken from the bookmarks here: what WebDAV lacks is pushed,
+  // what only it has is added here, and its tombstones still remove what they
+  // name. Nothing here follows WebDAV into another folder.
+  if (!agreed) {
+    oldRemoteState = baselineKnownTo(oldRemoteState, currentRemoteState);
+  }
 
   // Calculate changes using 3-state sync algorithm
   const { localChanges, remoteChanges, newState } = calcSyncChanges(
@@ -1111,6 +1118,18 @@ async function handleClearTombstones(config, maxAgeDays) {
   }
 }
 
+/**
+ * At startup without a baseline (first run, storage cleared): take it from
+ * the bookmarks here, so that what is deleted here before the first sync is a
+ * deletion. Not agreed with WebDAV: see baselineKnownTo.
+ */
+async function initializeBaseline() {
+  const lastSyncedState = await getLastSyncedState();
+  if (lastSyncedState.length > 0) return;
+  await saveLastSyncedState(await getLocalBookmarksSnapshot(), { agreed: false });
+  await setSyncStatus(`Initialized baseline from local: ${formatSyncTime()}`);
+}
+
 //*** BROWSER RUNTIME: listeners and startup. Also runs when the tests load this file, against the stubs of test/setup.js. ***
 if (typeof module === "undefined") {
   browser.bookmarks.onCreated.addListener(queueBookmarkEvent("created"));
@@ -1224,16 +1243,7 @@ if (typeof module === "undefined") {
           console.error("Could not merge copies of bookmarks:", error);
         }
 
-        // On first run, initialize lastSyncedState from current local bookmarks
-        // This ensures local state is preserved until user confirms sync changes
-        const lastSyncedState = await getLastSyncedState();
-        if (!lastSyncedState || lastSyncedState.length === 0) {
-          const localBookmarks = await getLocalBookmarksSnapshot();
-          await saveLastSyncedState(localBookmarks);
-          await setSyncStatus(
-            `Initialized baseline from local: ${formatSyncTime()}`,
-          );
-        }
+        await initializeBaseline();
 
         await syncAllBookmarks(
           config.url,
@@ -1271,6 +1281,7 @@ if (typeof module === "undefined") {
   applySync,
   handleForcePushLocal,
   handleClearTombstones,
+  initializeBaseline,
   formatSyncTime,
   ACTIONS,
 });

@@ -16,9 +16,28 @@ const {
   diffStates,
   movedKeys,
   baselineAfterApply,
+  baselineKnownTo,
 } = mod;
 
 describe("Sync Helper Functions", () => {
+  describe("baselineKnownTo()", () => {
+    const b = (title, path = ["Toolbar"]) => ({ title, url: `http://${title}.com`, path, index: 0 });
+
+    it("keeps what WebDAV has or has a tombstone for, not what only this browser has", () => {
+      const here = [b("Kept"), b("Deleted"), b("Moved"), b("Mine"), { title: "Toolbar", path: [], index: 1 }];
+      const remote = [
+        b("Kept"),
+        { ...b("Deleted"), deleted: true, deletedAt: 1 },
+        b("Moved", ["Menu"]),
+        { title: "Toolbar", path: [], index: 1 },
+      ];
+
+      const known = baselineKnownTo(here, remote);
+
+      expect(known.map((e) => e.title)).to.deep.equal(["Kept", "Deleted", "Toolbar"]);
+    });
+  });
+
   // ============================================
   // baselineAfterApply
   // ============================================

@@ -45,8 +45,26 @@ async function getLastSyncedState() {
   return storage.lastSyncedState || [];
 }
 
-async function saveLastSyncedState(state) {
-  await browser.storage.local.set({ lastSyncedState: state });
+/**
+ * Save the baseline.
+ * @param {Array} state
+ * @param {Object} [options]
+ * @param {boolean} [options.agreed=true] - This browser and WebDAV agree on
+ *   it: a sync wrote or confirmed it. Not so for a baseline taken from the
+ *   bookmarks here (startup, storage cleared) - see isBaselineAgreed.
+ */
+async function saveLastSyncedState(state, { agreed = true } = {}) {
+  await browser.storage.local.set({ lastSyncedState: state, baselineAgreed: agreed });
+}
+
+/**
+ * Did this browser and WebDAV agree on the baseline? Not when it was taken
+ * from the bookmarks here and no sync has written or confirmed it since; nor
+ * when an earlier version saved it, which did not record this.
+ */
+async function isBaselineAgreed() {
+  const storage = await browser.storage.local.get(["baselineAgreed"]);
+  return storage.baselineAgreed === true;
 }
 
 // ============================================
@@ -85,6 +103,7 @@ async function getDebugLogs() {
   addLocalTombstones,
   getLastSyncedState,
   saveLastSyncedState,
+  isBaselineAgreed,
   saveDebugLog,
   getDebugLogs,
 });

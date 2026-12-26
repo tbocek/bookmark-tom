@@ -231,6 +231,25 @@ function baselineAfterApply(baseline, done, bookmarks) {
   return [...result.values()];
 }
 
+/**
+ * The part WebDAV knows of a baseline that was taken from the bookmarks here
+ * and never agreed with WebDAV (a new machine, storage cleared, WebDAV set up
+ * after installing): the entries WebDAV has or has a tombstone for. Merged
+ * against all of it, a bookmark here that WebDAV has in another folder would
+ * look moved by another machine and follow it there, and a second copy would
+ * be deleted. Left out, the bookmarks here that WebDAV lacks are this
+ * browser's additions: pushed, where they are. WebDAV's tombstones still
+ * remove what they name, and so do the deletions made here since.
+ *
+ * @param {Array} baseline
+ * @param {Array} remoteState - The file, bookmarks and tombstones
+ * @returns {Array}
+ */
+function baselineKnownTo(baseline, remoteState) {
+  const known = new Set(remoteState.map(bookmarkKey));
+  return baseline.filter((entry) => known.has(bookmarkKey(entry)));
+}
+
 // ============================================
 // DIFF FUNCTION
 // ============================================
@@ -544,4 +563,5 @@ function calcSyncChanges(oldRemoteState, currentLocalState, currentRemoteState) 
   isSyncableEntry,
   normalizeStoredState,
   baselineAfterApply,
+  baselineKnownTo,
 });
