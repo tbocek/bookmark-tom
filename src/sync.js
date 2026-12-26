@@ -182,32 +182,53 @@ function normalizeStoredState(state, translatedToSync) {
  * of the baseline, a deletion of what it pulled on another machine would
  * look like an addition here and be pushed back. What failed or was not
  * reached, and the local changes not written yet, stay out: the next sync
- * deals with them. Positions stay as they were: the folders may not be in
- * the new order yet, and a baseline with it would make the old one here look
- * like a change to push. The next sync applies the order again.
+ * deals with them.
+ *
+ * Positions: the entries of the baseline keep their order. The order here
+ * may hold moves not synced yet, or the folders may not be in the merged
+ * order yet; with the order here the baseline would hide the one and make
+ * the old order look like a change to push. What the sync added goes where
+ * it is here, right after the entry before it that the baseline holds, so
+ * that it does not look moved here. The folders with additions are numbered
+ * anew (0, 1, ...).
  *
  * @param {Array} baseline - The baseline the changes were computed from
  * @param {Object} done - The changes made here, { deletions, insertions }
  *   (see modifyLocalBookmarks)
+ * @param {Array} bookmarks - The bookmarks here now (retrieveLocalBookmarks)
  * @returns {Array}
  */
-function baselineAfterApply(baseline, done) {
+function baselineAfterApply(baseline, done, bookmarks) {
   const gone = new Set(done.deletions.map(bookmarkKey));
-  const result = baseline.filter((entry) => !gone.has(bookmarkKey(entry)));
-  const present = new Set(result.map(bookmarkKey));
+  const result = byKey(baseline.filter((entry) => !gone.has(bookmarkKey(entry))));
+  const orders = folderOrders([...result.values()]);
+  const added = new Map();
   for (const entry of done.insertions) {
     const key = bookmarkKey(entry);
-    if (present.has(key)) continue;
-    present.add(key);
-    result.push(entry);
+    if (!result.has(key) && !added.has(key)) added.set(key, entry);
   }
-  return result;
-}
+  for (const [key, entry] of added) result.set(key, entry);
 
-function pathStartsWith(path, folderPath) {
-  if (!path || !folderPath) return false;
-  if (path.length < folderPath.length) return false;
-  return folderPath.every((segment, i) => path[i] === segment);
+  const hereOrders = folderOrders(bookmarks);
+  const folderOf = (entry) => JSON.stringify(entry.path || []);
+  for (const folder of new Set([...added.values()].map(folderOf))) {
+    const order = orders.get(folder) || [];
+    const placed = new Set(order);
+    let last = null;
+    for (const key of hereOrders.get(folder) || []) {
+      if (added.has(key)) {
+        order.splice(order.indexOf(last) + 1, 0, key);
+        placed.add(key);
+      }
+      if (placed.has(key)) last = key;
+    }
+    // Not here any more (the user removed it meanwhile): at the end
+    for (const [key, entry] of added) {
+      if (folderOf(entry) === folder && !placed.has(key)) order.push(key);
+    }
+    order.forEach((key, index) => result.set(key, { ...result.get(key), index }));
+  }
+  return [...result.values()];
 }
 
 // ============================================
@@ -515,7 +536,6 @@ function calcSyncChanges(oldRemoteState, currentLocalState, currentRemoteState) 
   getActive,
   getTombstones,
   createTombstone,
-  pathStartsWith,
   ROOT_FOLDER_NAMES,
   syncTitle,
   rootFolderId,

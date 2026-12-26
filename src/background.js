@@ -838,8 +838,8 @@ async function applySync(
       )),
     );
 
-    // The user changed bookmarks meanwhile: stop before restoring or moving
-    // anything below, which could undo what they just did.
+    // The user changed bookmarks meanwhile: stop before moving anything
+    // below, which could undo what they just did.
     if (localChangedSince(localVersion)) {
       throw createLocalChangedError();
     }
@@ -848,11 +848,9 @@ async function applySync(
     failures.push(
       ...(await arrangeFolders(pendingNewState, interrupted)),
     );
-    const finalBookmarks = await getLocalBookmarksSnapshot();
-
-    // The events kept the id map up to date; reading it again makes sure no
-    // mistake in it lasts.
-    await loadIdMap();
+    // The bookmarks as they are now. The events kept the id map up to date;
+    // reading it along with them makes sure no mistake in it lasts.
+    const finalBookmarks = retrieveLocalBookmarks(await loadIdMap());
 
     // A change the user made meanwhile comes first: it may be why something
     // failed, and the next sync works from the new state anyway. Writing now
@@ -900,7 +898,11 @@ async function applySync(
   } finally {
     if (!baselineSaved && hasChanges(done)) {
       try {
-        const recorded = baselineAfterApply(baseline, done);
+        const recorded = baselineAfterApply(
+          baseline,
+          done,
+          await getLocalBookmarksSnapshot(),
+        );
         if (JSON.stringify(recorded) !== JSON.stringify(baseline)) {
           await saveLastSyncedState(recorded);
         }

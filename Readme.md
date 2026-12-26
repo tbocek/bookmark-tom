@@ -175,7 +175,7 @@ Remote:      { title: "News", url: "https://news.com/updated" }
 Result:      "News" with https://news.com/updated stays
 ```
 
-Positions are merged per folder. The order on WebDAV is the start: it holds what the other machines moved. What the syncing machine moved or added goes right after the bookmark it follows there; a bookmark added at the end stays at the end, one added at the top stays at the top. If both machines moved the same bookmark, the syncing machine wins. After applying the changes, the sync puts each folder whose order differs into the merged order, so a folder sorted on one machine arrives sorted, and a new or renamed folder keeps its place.
+Positions are merged per folder. The order on WebDAV is the start: it holds what the other machines moved. What the syncing machine moved or added goes right after the bookmark it follows there; a bookmark added at the end stays at the end, one added at the top stays at the top. If both machines moved the same bookmark, the syncing machine wins. After applying the changes, the sync puts each folder whose order differs into the merged order, moving only the bookmarks that are out of place, so a folder sorted on one machine arrives sorted, and a new or renamed folder keeps its place.
 
 ```
 Baseline:    a b c d e
@@ -331,7 +331,7 @@ A change the user makes while a sync applies its changes is still recorded, and 
 
 A path cannot name a folder without a name, so such folders are not synced, nor is anything inside them. Moving a bookmark into one removes it from the sync (and from your other machines); moving it out adds it again.
 
-When another machine deletes a folder, the sync first deletes what it knows inside, then the folder, with any separators and empty folders left in it, only if no bookmark is left in it. A folder that still holds bookmarks in a folder without a name, or bookmarks put there while the sync ran, is kept, and comes back on the other machines.
+When another machine deletes a folder, the sync first deletes what it knows inside and moves out what went elsewhere, then the folder, with any separators and empty folders left in it, only if no bookmark is left in it. A folder that still holds bookmarks in a folder without a name, or bookmarks put there while the sync ran, is kept, and comes back on the other machines.
 
 Separators are not synced either: they all look alike, so the sync cannot tell one from another. Each machine keeps its own. Positions are counted without separators and folders without a name, so machines with different separators still agree on the order of the bookmarks, and a bookmark the sync places goes right before the one that follows it, leaving the separators where they are.
 

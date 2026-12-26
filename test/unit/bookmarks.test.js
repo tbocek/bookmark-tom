@@ -10,7 +10,7 @@ global.ROOT_FOLDER_NAMES = syncMod.ROOT_FOLDER_NAMES;
 global.syncTitle = syncMod.syncTitle;
 global.rootFolderId = syncMod.rootFolderId;
 global.rootFolderIndex = syncMod.rootFolderIndex;
-global.pathStartsWith = syncMod.pathStartsWith;
+global.movedKeys = syncMod.movedKeys;
 
 const mod = loadModule("src/bookmarks.js");
 const {
@@ -242,6 +242,9 @@ describe("Bookmarks Module", () => {
     });
 
     it("follows the sync's own changes: a removed folder is gone with its contents, a moved bookmark is at its new place", async () => {
+      // Looked up once before, so that the changes below update what was built
+      expect(bookmarkIdsAt("http://x.com", "X", [TB])).to.deep.equal(["x2", "x3"]);
+
       await ownBookmarks.move("x2", { parentId: "news" });
       await ownBookmarks.remove("x1");
 
@@ -444,12 +447,26 @@ describe("Bookmarks Module", () => {
       expect(browser.bookmarks.getChildren.called, "not even read one by one").to.be.false;
     });
 
-    it("skips what is missing here and puts what only this browser has after the rest", async () => {
-      const fake = fakeBookmarks({ toolbar_____: sites("X", "B", "A") }).install(browser.bookmarks);
+    it("skips what is missing here and leaves what only this browser has where it is", async () => {
+      const fake = fakeBookmarks({ toolbar_____: sites("X", "B", "C", "A") }).install(browser.bookmarks);
 
-      await arrangeFolders(target("A", "Missing", "B"));
+      await arrangeFolders(target("A", "Missing", "B", "C"));
 
-      expect(fake.titles(TB)).to.deep.equal(["A", "B", "X"]);
+      expect(fake.titles(TB)).to.deep.equal(["X", "A", "B", "C"]);
+    });
+
+    it("moves only what is out of order: one bookmark from the top to the end is one move", async () => {
+      const titles = Array.from({ length: 21 }, (_, i) => `s${i}`);
+      const fake = fakeBookmarks({ toolbar_____: sites(...titles) }).install(browser.bookmarks);
+      browser.bookmarks.move.resetHistory();
+      browser.bookmarks.getChildren.resetHistory();
+      const wanted = [...titles.slice(1), titles[0]];
+
+      await arrangeFolders(target(...wanted));
+
+      expect(fake.titles(TB)).to.deep.equal(wanted);
+      expect(browser.bookmarks.move.callCount).to.equal(1);
+      expect(browser.bookmarks.getChildren.callCount, "the folder read once").to.equal(1);
     });
 
     it("stops once the user changed something, so that nothing undoes it", async () => {
@@ -460,7 +477,7 @@ describe("Bookmarks Module", () => {
       await arrangeFolders(target("D", "C", "B", "A"), () => ++checks > 1);
 
       expect(browser.bookmarks.move.callCount, "only the move before the change").to.equal(1);
-      expect(fake.titles(TB)).to.deep.equal(["D", "A", "B", "C"]);
+      expect(fake.titles(TB)).to.deep.equal(["B", "C", "D", "A"]);
     });
 
     it("reports a refused move and still places the others", async () => {
@@ -472,7 +489,7 @@ describe("Bookmarks Module", () => {
 
       expect(failures).to.have.lengthOf(1);
       expect(failures[0]).to.include({ action: "reorder", title: "B", error: "refused" });
-      expect(fake.titles(TB)[0]).to.equal("C");
+      expect(fake.titles(TB), "B stays, A goes after C").to.deep.equal(["B", "C", "A"]);
     });
   });
 
@@ -554,6 +571,26 @@ describe("Bookmarks Module", () => {
 
       expect(fake.titles(TB)).to.deep.equal(["P", "B", "X", "C", "D", "E", "Other"]);
       expect(fake.titles(TB, "Other")).to.deep.equal(["A"]);
+    });
+
+    it("a bookmark Firefox does not let move out keeps its deleted folder, and the move is reported", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: [{ title: "Old", children: [{ title: "o", url: "https://o.ex/" }] }, { title: "New", children: [] }],
+      }).install(browser.bookmarks);
+      // Refused once: a second try would get through
+      let refused = false;
+      fake.refuse("move", (id) => !refused && id === fake.idAt(TB, "Old", "o") && (refused = true));
+      const done = { deletions: [], insertions: [] };
+
+      const failures = await modifyLocalBookmarks(
+        [folder("Old", 0), site("o", 0, [TB, "Old"])],
+        [site("o", 0, [TB, "New"])],
+        { done },
+      );
+
+      expect(failures.map((f) => [f.action, f.title])).to.deep.equal([["move", "o"]]);
+      expect(fake.titles(TB, "Old")).to.deep.equal(["o"]);
+      expect(done.deletions, "neither the folder nor the move made").to.be.empty;
     });
 
     it("keeps a deleted folder that still holds bookmarks the sync does not see", async () => {
@@ -754,17 +791,15 @@ describe("Bookmarks Module", () => {
       expect(calls).to.deep.equal([["move", "x", { parentId: "dev", index: 0 }]]);
     });
 
-    it("moves a bookmark out of a folder before that folder is deleted", async () => {
+    it("moves a bookmark out of a folder that is deleted, then deletes the folder", async () => {
       const inboxFolder = { title: "Inbox", path: ["Toolbar"], index: 0 };
 
       await modifyLocalBookmarks([inboxFolder, x("Inbox")], [x("Dev", 0)]);
 
-      const kinds = calls.map((c) => c[0]);
-      expect(kinds.indexOf("move"), "moved first").to.equal(0);
-      expect(calls, "folder deleted").to.deep.include(["remove", "inbox"]);
-      expect(kinds, "not recreated").to.not.include("create");
-      // Final placement uses the target index
-      expect(calls[calls.length - 1]).to.deep.equal(["move", "x", { parentId: "dev", index: 0 }]);
+      expect(calls).to.deep.equal([
+        ["move", "x", { parentId: "dev", index: 0 }],
+        ["remove", "inbox"],
+      ]);
     });
 
     it("reports a move as made: the bookmark left its old place for the new one", async () => {
@@ -1384,6 +1419,30 @@ describe("Bookmarks Module", () => {
 
       expect(entriesRemovedBy(map, "moved", "f", { parentId: "tb", index: 1, oldParentId: "tb", oldIndex: 0 })).to.be.empty;
       expect(entriesRemovedBy(map, "moved", "b", { parentId: "tb", index: 0, oldParentId: "tb", oldIndex: 1 })).to.be.empty;
+    });
+
+    it("a folder moved out of a folder that is removed later stays, with what is inside", () => {
+      const map = buildIdMap(tree());
+      const removeF = { parentId: "tb", index: 0, node: { id: "f", title: "F", type: "folder" } };
+      expect(entriesRemovedBy(map, "removed", "f", removeF)).to.have.lengthOf(4);
+
+      updateIdMap(map, "moved", "sub", { parentId: "tb", index: 3, oldParentId: "f", oldIndex: 0 });
+
+      expect(map.c.path).to.deep.equal(["Toolbar", "Sub"]);
+      expect(show(entriesRemovedBy(map, "removed", "f", removeF))).to.deep.equal(["Toolbar/F", "Toolbar/F/a"]);
+      updateIdMap(map, "removed", "f", removeF);
+      expect(Object.keys(map)).to.include.members(["sub", "c"]);
+      expect(Object.keys(map)).to.not.include.members(["f", "a"]);
+    });
+
+    it("a folder moved within its folder keeps the paths inside", () => {
+      const map = buildIdMap(tree());
+
+      updateIdMap(map, "moved", "f", { parentId: "tb", index: 1, oldParentId: "tb", oldIndex: 0 });
+
+      expect(map.f.index).to.equal(1);
+      expect(map.c.path).to.deep.equal(["Toolbar", "F", "Sub"]);
+      expect(show(entriesRemovedBy(map, "changed", "f", { title: "G" }))).to.have.lengthOf(4);
     });
 
     it("a new bookmark gets the path of its folder", () => {

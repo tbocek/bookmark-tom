@@ -10,7 +10,6 @@ const {
   getActive,
   getTombstones,
   createTombstone,
-  pathStartsWith,
   folderKey,
   foldersHolding,
   protectFoldersWithContent,
@@ -28,36 +27,66 @@ describe("Sync Helper Functions", () => {
     const titles = (state) => state.map((e) => `${e.path.join("/")}/${e.title}@${e.index}`);
 
     it("records what was added and removed here", () => {
-      const result = baselineAfterApply([b("X"), b("D", 1)], {
-        insertions: [b("Y", 2)],
-        deletions: [b("D", 1)],
-      });
+      const result = baselineAfterApply(
+        [b("X"), b("D", 1)],
+        { insertions: [b("Y", 2)], deletions: [b("D", 1)] },
+        [b("X", 0), b("Y", 1)],
+      );
 
-      expect(titles(result)).to.deep.equal(["Toolbar/X@0", "Toolbar/Y@2"]);
+      expect(titles(result)).to.deep.equal(["Toolbar/X@0", "Toolbar/Y@1"]);
     });
 
     it("records a move as the bookmark in its new folder", () => {
-      const result = baselineAfterApply([b("X"), b("Y", 1)], {
-        insertions: [b("X", 0, ["Toolbar", "F"])],
-        deletions: [b("X")],
-      });
+      const result = baselineAfterApply(
+        [b("X"), b("Y", 1)],
+        { insertions: [b("X", 0, ["Toolbar", "F"])], deletions: [b("X")] },
+        [b("Y", 0), b("X", 0, ["Toolbar", "F"])],
+      );
 
       expect(titles(result)).to.deep.equal(["Toolbar/Y@1", "Toolbar/F/X@0"]);
     });
 
-    it("keeps the old positions: the folders may not be in the new order yet", () => {
-      const result = baselineAfterApply([b("X", 0), b("Y", 1)], {
-        insertions: [b("X", 1), b("Y", 0)],
-        deletions: [],
-      });
+    it("keeps the order of what was there: the folders may not be in the new order yet", () => {
+      const result = baselineAfterApply(
+        [b("X", 0), b("Y", 1)],
+        { insertions: [b("X", 1), b("Y", 0)], deletions: [] },
+        [b("Y", 0), b("X", 1)],
+      );
 
       expect(titles(result)).to.deep.equal(["Toolbar/X@0", "Toolbar/Y@1"]);
+    });
+
+    it("puts what was added where it is here, right after the entry before it that was there", () => {
+      // Here: n is new and not synced yet, c moved up, x was just added
+      const result = baselineAfterApply(
+        [b("a", 0), b("b", 1), b("c", 2)],
+        { insertions: [b("x", 1), b("y", 0, ["Toolbar", "F"])], deletions: [] },
+        [b("c", 0), b("y", 0, ["Toolbar", "F"]), b("a", 1), b("n", 2), b("x", 3), b("b", 4)],
+      );
+
+      expect(titles(result)).to.deep.equal([
+        "Toolbar/a@0",
+        "Toolbar/b@2",
+        "Toolbar/c@3",
+        "Toolbar/x@1",
+        "Toolbar/F/y@0",
+      ]);
+    });
+
+    it("puts what was added first here at the start, and what is gone again at the end", () => {
+      const result = baselineAfterApply(
+        [b("a", 0), b("b", 1)],
+        { insertions: [b("x", 0), b("gone", 1)], deletions: [] },
+        [b("x", 0), b("a", 1), b("b", 2)],
+      );
+
+      expect(titles(result)).to.deep.equal(["Toolbar/a@1", "Toolbar/b@2", "Toolbar/x@0", "Toolbar/gone@3"]);
     });
 
     it("leaves the baseline as it is when nothing was made", () => {
       const baseline = [b("X"), b("Y", 1)];
 
-      expect(baselineAfterApply(baseline, { insertions: [], deletions: [] })).to.deep.equal(baseline);
+      expect(baselineAfterApply(baseline, { insertions: [], deletions: [] }, [b("Y"), b("X", 1)])).to.deep.equal(baseline);
     });
   });
 
@@ -191,40 +220,6 @@ describe("Sync Helper Functions", () => {
 
     it("returns empty array for null input", () => {
       expect(getTombstones(null)).to.deep.equal([]);
-    });
-  });
-
-  // ============================================
-  // pathStartsWith
-  // ============================================
-  describe("pathStartsWith()", () => {
-    it("returns true for exact path match", () => {
-      expect(pathStartsWith(["Toolbar", "F"], ["Toolbar", "F"])).to.be.true;
-    });
-
-    it("returns true for prefix match", () => {
-      expect(pathStartsWith(["Toolbar", "F", "Sub"], ["Toolbar", "F"])).to.be
-        .true;
-    });
-
-    it("returns false when not a prefix", () => {
-      expect(pathStartsWith(["Toolbar", "G"], ["Toolbar", "F"])).to.be.false;
-    });
-
-    it("returns false for null path", () => {
-      expect(pathStartsWith(null, ["Toolbar"])).to.be.false;
-    });
-
-    it("returns false for null folderPath", () => {
-      expect(pathStartsWith(["Toolbar"], null)).to.be.false;
-    });
-
-    it("returns false when path is shorter than folderPath", () => {
-      expect(pathStartsWith(["Toolbar"], ["Toolbar", "F"])).to.be.false;
-    });
-
-    it("returns true for empty folderPath (matches everything)", () => {
-      expect(pathStartsWith(["Toolbar"], [])).to.be.true;
     });
   });
 

@@ -11,7 +11,7 @@ global.arraysEqual = syncMod.arraysEqual;
 global.calcSyncChanges = syncMod.calcSyncChanges;
 global.createTombstone = syncMod.createTombstone;
 global.bookmarkKey = syncMod.bookmarkKey;
-global.pathStartsWith = syncMod.pathStartsWith;
+global.movedKeys = syncMod.movedKeys;
 global.folderKey = syncMod.folderKey;
 global.foldersHolding = syncMod.foldersHolding;
 global.getActive = syncMod.getActive;
@@ -57,7 +57,6 @@ global.firefoxIndex = bookmarksMod.firefoxIndex;
 global.buildIdMap = bookmarksMod.buildIdMap;
 global.entriesRemovedBy = bookmarksMod.entriesRemovedBy;
 global.updateIdMap = bookmarksMod.updateIdMap;
-global.ensureLocalBookmark = bookmarksMod.ensureLocalBookmark;
 global.modifyLocalBookmarks = bookmarksMod.modifyLocalBookmarks;
 global.applyFailure = bookmarksMod.applyFailure;
 global.arrangeFolders = bookmarksMod.arrangeFolders;
@@ -2248,6 +2247,24 @@ describe("Background Module", () => {
       expect(result.success, JSON.stringify(result)).to.be.true;
       expect(fake.titles(TB)).to.deep.equal(["X"]);
       expect(file.some((b) => b.deleted && b.title === "Y")).to.be.true;
+    });
+
+    it("a sync whose write failed records what it added where it is here, so that it does not look moved", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: ["a", "b", "c", "d"].map((t) => ({ title: t, url: `https://${t}.ex/` })),
+      }).install(browser.bookmarks);
+      const here = await getLocalBookmarksSnapshot();
+      store.lastSyncedState = here;
+      store.tombstones = [];
+      // Another machine moved c to the top and added x after a
+      file = [...here.filter((b) => !b.url), ...["c", "a", "x", "b", "d"].map((t, i) => site(t, i))];
+      failPut = true;
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      expect(fake.titles(TB)).to.deep.equal(["c", "a", "x", "b", "d"]);
+      const baseline = store.lastSyncedState.filter((b) => b.url).sort((p, q) => p.index - q.index);
+      expect(baseline.map((b) => b.title), "the old order, x after a as here").to.deep.equal(["a", "x", "b", "c", "d"]);
     });
 
     it("another machine's new order arrives exactly, and nothing is written back", async () => {
