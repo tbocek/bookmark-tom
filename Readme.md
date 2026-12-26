@@ -26,7 +26,7 @@ Next, open Firefox and navigate to:
 ```
 about:debugging#/runtime/this-firefox
 ```
-Then, click on "Load Temporary Add-on..." and select the ```manifest.json``` file from the cloned repository. The extension should now be visible in your browser. To apply code changes:
+Then, click on "Load Temporary Add-on..." and select the ```src/manifest.json``` file from the cloned repository. The extension should now be visible in your browser. To apply code changes:
    * Click "Reload".
    * To view logs, click "Inspect". A new window will open where you can see the console logs.
 
@@ -55,7 +55,7 @@ To make this extension/addon work, enter your WebDAV settings in the options:
 * **Download config** / **Load config** save the settings to a file and read them back, to set up another machine. The file holds your password in clear text.
 * **Clear tombstones older than** removes old tombstones (see [Tombstones](#tombstones)) on WebDAV and in this browser.
 * **Push this version to WebDAV**: see [This Version Is Master](#this-version-is-master).
-* **Show debug logs** prints the last 3 syncs that changed something to the browser console.
+* **Show debug logs** prints the changes of the last 3 syncs that changed something to the browser console, and for the newest one also the states it merged (baseline, this browser, WebDAV, result).
 
 ### Synchronization
 
@@ -346,7 +346,7 @@ Separators are not synced either: they all look alike, so the sync cannot tell o
 ### Event-Driven Sync
 - A bookmark change in this browser starts a sync one second later. Further changes within that second restart the wait.
 
-Only "Sync now" opens the confirmation page right away. When a sync started by the timer or by a bookmark change needs confirmation, a notification asks first, so that bookmarking a page does not pull you to another tab. Proceed applies exactly the changes the page shows: if a newer sync replaced them meanwhile, the page reloads with the new ones. A sync that finds nothing left to do closes a page that still shows older changes.
+Only "Sync now" opens the confirmation page right away. When a sync started by the timer or by a bookmark change needs confirmation, a notification asks first, so that bookmarking a page does not pull you to another tab; none comes while the confirmation page is open. Proceed applies exactly the changes the page shows: if a newer sync replaced them meanwhile, the page reloads with the new ones. A sync that finds nothing left to do closes a page that still shows older changes.
 
 ## Browser Compatibility
 The extension works with Firefox 140 or newer on the desktop. It does not work with Fennec / Firefox for Android or Wolvic, because they do not support the [bookmark API](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks).

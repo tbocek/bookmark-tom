@@ -150,6 +150,27 @@ describe("Storage Module", () => {
       const saved = browser.storage.local.set.firstCall.args[0].debugLogs;
       expect(saved).to.have.lengthOf(1);
     });
+
+    it("keeps the states only in the newest log, the changes in all", async () => {
+      const log = (ts) => ({
+        timestamp: ts,
+        baseline: ["b"],
+        local: ["l"],
+        remote: ["r"],
+        newState: ["n"],
+        changes: { localIns: [`x${ts}`] },
+      });
+      browser.storage.local.get.resolves({ debugLogs: [log(2), { timestamp: 1, changes: {} }] });
+
+      await saveDebugLog(log(3));
+
+      const saved = browser.storage.local.set.firstCall.args[0].debugLogs;
+      expect(saved).to.deep.equal([
+        log(3),
+        { timestamp: 2, changes: { localIns: ["x2"] } },
+        { timestamp: 1, changes: {} },
+      ]);
+    });
   });
 
   describe("getDebugLogs()", () => {

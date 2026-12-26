@@ -55,14 +55,18 @@ async function saveLastSyncedState(state) {
 
 const MAX_DEBUG_LOGS = 3;
 
+/**
+ * Keep `logEntry` as the newest of the last MAX_DEBUG_LOGS logs. Only the
+ * newest keeps the states (baseline, local, remote, newState), the older ones
+ * their changes: with many bookmarks the states are large, and every sync
+ * that changes something rewrites the logs.
+ */
 async function saveDebugLog(logEntry) {
   const storage = await browser.storage.local.get(["debugLogs"]);
-  const logs = storage.debugLogs || [];
-  logs.unshift(logEntry); // Add to front
-  if (logs.length > MAX_DEBUG_LOGS) {
-    logs.length = MAX_DEBUG_LOGS; // Keep only last 3
-  }
-  await browser.storage.local.set({ debugLogs: logs });
+  const older = (storage.debugLogs || [])
+    .slice(0, MAX_DEBUG_LOGS - 1)
+    .map(({ baseline, local, remote, newState, ...rest }) => rest);
+  await browser.storage.local.set({ debugLogs: [logEntry, ...older] });
 }
 
 async function getDebugLogs() {

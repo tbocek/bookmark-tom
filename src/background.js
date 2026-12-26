@@ -297,6 +297,23 @@ function isConfirmationPage(tab) {
   return typeof tab.url === "string" && tab.url.startsWith(url);
 }
 
+/** The tab that shows the confirmation page, or null. */
+async function findConfirmationTab() {
+  if (confirmationTabId !== null) {
+    try {
+      const tab = await browser.tabs.get(confirmationTabId);
+      if (tab && isConfirmationPage(tab)) return tab;
+    } catch (e) {
+      confirmationTabId = null;
+    }
+  }
+  // A tab restored after a browser restart
+  const [tab] = await browser.tabs.query({
+    url: browser.runtime.getURL("confirmation/confirmation.html"),
+  });
+  return tab || null;
+}
+
 /**
  * Open (or reload) the confirmation page for a computed sync.
  * @param {Object} syncData - What the page shows (localChanges,
@@ -306,29 +323,11 @@ async function displayConfirmationPage(syncData) {
   // Store in memory for confirmation page and handlers (avoids storage)
   confirmationData = { id: ++confirmationCount, ...syncData };
 
-  const confirmationPageUrl = browser.runtime.getURL(
-    "confirmation/confirmation.html",
-  );
-
-  if (confirmationTabId !== null) {
-    try {
-      const existingTab = await browser.tabs.get(confirmationTabId);
-      if (existingTab && isConfirmationPage(existingTab)) {
-        await browser.tabs.update(confirmationTabId, { active: true });
-        await browser.tabs.reload(confirmationTabId);
-        return;
-      }
-    } catch (e) {
-      confirmationTabId = null;
-    }
-  }
-
-  const tabs = await browser.tabs.query({ url: confirmationPageUrl });
-  if (tabs.length > 0) {
-    const tab = tabs[0];
+  const tab = await findConfirmationTab();
+  if (tab) {
+    confirmationTabId = tab.id;
     await browser.tabs.update(tab.id, { active: true });
     await browser.tabs.reload(tab.id);
-    confirmationTabId = tab.id;
     return;
   }
 
@@ -341,7 +340,7 @@ async function displayConfirmationPage(syncData) {
   }
 
   const newTab = await browser.tabs.create({
-    url: confirmationPageUrl,
+    url: browser.runtime.getURL("confirmation/confirmation.html"),
   });
   confirmationTabId = newTab.id;
 }
@@ -496,10 +495,11 @@ async function syncAllBookmarksOnce(
   // Stored states may come from earlier versions: this browser's translated
   // root folder names, root folders at other positions, entries from folders
   // without a name. Bring them into the form the bookmarks are read in.
-  const rootNames = await getRootNameMap();
+  const tree = await browser.bookmarks.getTree();
+  const rootNames = rootNameMap(tree);
 
   // Get current local state
-  const localBookmarks = await getLocalBookmarksSnapshot();
+  const localBookmarks = retrieveLocalBookmarks(tree);
   const localTombstones = normalizeStoredState(
     await getLocalTombstones(),
     rootNames,
@@ -634,11 +634,14 @@ async function syncAllBookmarksOnce(
     };
   };
   const pendingDebugLog = buildDebugLog();
-  console.log("Sync:", pendingDebugLog);
+  const counts = (changes) =>
+    `+${changes.insertions.length} -${changes.deletions.length} ~${changes.updates.length}`;
+  console.log(`Sync: this browser ${counts(localChanges)}, WebDAV ${counts(remoteChanges)}`);
 
   const syncData = {
     localChanges,
     remoteChanges,
+    baseline: oldRemoteState,
     remoteBookmarks: remoteData,
     remoteState: currentRemoteState,
     pendingNewState: newState,
@@ -670,6 +673,9 @@ async function syncAllBookmarksOnce(
   await setSyncStatus(`Changes waiting for your confirmation: ${formatSyncTime()}`);
 
   if (inBackground) {
+    // The confirmation page is open already. If what it shows is out of
+    // date, Proceed notices and shows the current changes instead.
+    if (confirmationData && (await findConfirmationTab())) return;
     pendingConfirmation = showConfirmation;
     browser.notifications
       .create("bookmark-sync", {
@@ -762,6 +768,8 @@ async function handleSync(config, page = {}) {
  *
  * @param {Object} config - { url, username, password }
  * @param {Object} syncData - The computed sync (see syncAllBookmarksOnce)
+ * @param {Array} syncData.baseline - The baseline the changes were computed
+ *   from
  * @param {Array} syncData.remoteBookmarks - The remote file as read
  * @param {Array} [syncData.remoteState] - The same with the sync's root folder
  *   names (defaults to remoteBookmarks)
@@ -782,6 +790,7 @@ async function applySync(
   config,
   {
     localChanges,
+    baseline,
     remoteBookmarks,
     remoteState = remoteBookmarks,
     pendingNewState,
@@ -817,11 +826,6 @@ async function applySync(
   // A change the user makes meanwhile stops the changes here: going on could
   // undo it (move a bookmark they just moved, delete one they moved away)
   const interrupted = () => localChangedSince(localVersion);
-  // The baseline these changes were computed from
-  const baseline = normalizeStoredState(
-    await getLastSyncedState(),
-    await getRootNameMap(),
-  );
   let baselineSaved = false;
   // The changes made here, for the baseline if it cannot be saved
   const done = { deletions: [], insertions: [] };
@@ -933,8 +937,9 @@ async function handleForcePushLocal(config) {
     throw new Error("Not configured - set WebDAV URL in options");
   }
 
-  const rootNames = await getRootNameMap();
-  const localBookmarks = await getLocalBookmarksSnapshot();
+  const tree = await browser.bookmarks.getTree();
+  const rootNames = rootNameMap(tree);
+  const localBookmarks = retrieveLocalBookmarks(tree);
   const localTombstones = normalizeStoredState(
     await getLocalTombstones(),
     rootNames,
@@ -1004,8 +1009,9 @@ function queueBookmarkEvent(type) {
     return runExclusive(async () => {
       try {
         await addLocalTombstones(tombstones);
-        // Two copies of a bookmark in one folder are one for the sync
-        if (type !== "removed") {
+        // Two copies of a bookmark in one folder are one for the sync. A
+        // move within its folder makes none (sorting a folder moves each).
+        if (type !== "removed" && !(type === "moved" && info.parentId === info.oldParentId)) {
           await removeDuplicateBookmarks(id);
         }
       } finally {
@@ -1154,7 +1160,10 @@ if (typeof module === "undefined") {
     try {
       // Read-only requests answer right away, even while a sync runs
       if (message.command === "getConfirmationData") {
-        return confirmationData;
+        // What the page shows; the states behind it stay here
+        if (!confirmationData) return null;
+        const { id, localChanges, remoteChanges } = confirmationData;
+        return { id, localChanges, remoteChanges };
       }
       if (message.command === "getDebugLogs") {
         return await getDebugLogs();

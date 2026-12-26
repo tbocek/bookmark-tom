@@ -506,10 +506,10 @@ async function ensureFolder(path) {
 /**
  * This browser's translated root folder names that differ from the names the
  * sync uses. Empty in an English Firefox.
- * @returns {Promise<Object>} translated name -> sync name
+ * @param {Array} tree - browser.bookmarks.getTree()
+ * @returns {Object} translated name -> sync name
  */
-async function getRootNameMap() {
-  const tree = await browser.bookmarks.getTree();
+function rootNameMap(tree) {
   const roots = (tree && tree[0] && tree[0].children) || [];
   const map = {};
   for (const root of roots) {
@@ -903,7 +903,7 @@ async function arrangeFolders(target, interrupted = () => false) {
   buildIdMap,
   entriesRemovedBy,
   updateIdMap,
-  getRootNameMap,
+  rootNameMap,
   retrieveLocalBookmarks,
   getLocalBookmarksSnapshot,
   loadIdMap,

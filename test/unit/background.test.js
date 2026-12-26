@@ -47,7 +47,7 @@ global.loadConfig = webdavMod.loadConfig;
 
 // Load bookmarks.js and make functions global
 const bookmarksMod = loadModule("src/bookmarks.js");
-global.getRootNameMap = bookmarksMod.getRootNameMap;
+global.rootNameMap = bookmarksMod.rootNameMap;
 global.retrieveLocalBookmarks = bookmarksMod.retrieveLocalBookmarks;
 global.getLocalBookmarksSnapshot = bookmarksMod.getLocalBookmarksSnapshot;
 global.takeOwnEvent = bookmarksMod.takeOwnEvent;
@@ -1366,6 +1366,19 @@ describe("Background Module", () => {
       expect(data.tombstones.map((t) => `${t.path.join("/")}/${t.title}`)).to.deep.equal(["Toolbar/B/N"]);
     });
 
+    it("a move within its folder is not checked for copies, a move to another folder is", async () => {
+      realisticStorage({ tombstones: [] });
+      browser.bookmarks.get.resetHistory();
+      browser.bookmarks.get.resolves([{ id: "a", parentId: "fb" }]);
+
+      // Sorting a folder moves each bookmark in it
+      await onMoved("a", { parentId: "toolbar", index: 2, oldParentId: "toolbar", oldIndex: 0 });
+      expect(browser.bookmarks.get.called, "a reorder makes no copy").to.be.false;
+
+      await onMoved("a", { parentId: "fb", index: 0, oldParentId: "toolbar", oldIndex: 2 });
+      expect(browser.bookmarks.get.calledWith("a"), "checked in its new folder").to.be.true;
+    });
+
     it("events the sync causes itself are not recorded, the user's at the same time are", async () => {
       const data = realisticStorage({ tombstones: [] });
       let userRecording;
@@ -1480,6 +1493,48 @@ describe("Background Module", () => {
       expect(messages().some((m) => m.includes("waiting for your confirmation"))).to.be.true;
       expect(browser.notifications.create.called, "notification").to.be.true;
       expect(browser.tabs.create.called, "no tab").to.be.false;
+    });
+
+    it("no notification while the confirmation page is open: it shows the changes already", async () => {
+      browser.bookmarks.getTree.resolves([
+        { id: "root", title: "", children: [{ id: "tb", title: "Toolbar", index: 0, children: [node("X", 0)] }] },
+      ]);
+      serve([root, toolbar, { ...entry("X", 0), deleted: true, deletedAt: 1 }]);
+      browser.notifications.create.reset();
+      browser.notifications.create.resolves();
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+      expect(browser.tabs.create.calledOnce, "the page opened").to.be.true;
+      browser.tabs.get.withArgs(1).resolves({ id: 1, url: "mockedURL" });
+
+      // The timer finds the same changes
+      await syncAllBookmarks(config.url, config.username, config.password, true);
+      expect(browser.notifications.create.called, "none while the page is open").to.be.false;
+
+      // The user closed the page: the next one asks again
+      browser.tabs.get.withArgs(1).rejects(new Error("no tab"));
+      await syncAllBookmarks(config.url, config.username, config.password, true);
+      expect(browser.notifications.create.calledOnce, "a notification once it is closed").to.be.true;
+
+      // A page restored after a restart shows no changes: it does not count
+      const onMessage = browser.runtime.onMessage.addListener.lastCall.args[0];
+      await onMessage({ action: ACTIONS.CANCEL }, {});
+      browser.tabs.query.resolves([{ id: 5, url: "mockedURL" }]);
+      await syncAllBookmarks(config.url, config.username, config.password, true);
+      expect(browser.notifications.create.calledTwice, "a notification despite the restored page").to.be.true;
+    });
+
+    it("the confirmation page gets the changes it shows, not the states behind them", async () => {
+      browser.bookmarks.getTree.resolves([
+        { id: "root", title: "", children: [{ id: "tb", title: "Toolbar", index: 0, children: [node("X", 0)] }] },
+      ]);
+      serve([root, toolbar, { ...entry("X", 0), deleted: true, deletedAt: 1 }]);
+      const onMessage = browser.runtime.onMessage.addListener.lastCall.args[0];
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+
+      const data = await onMessage({ command: "getConfirmationData" }, {});
+
+      expect(Object.keys(data).sort()).to.deep.equal(["id", "localChanges", "remoteChanges"]);
+      expect(data.localChanges.deletions.map((b) => b.title)).to.deep.equal(["X"]);
     });
 
     it("a change during the local apply stops it, so that nothing undoes the change", async () => {
@@ -1794,6 +1849,26 @@ describe("Background Module", () => {
 
       expect(browser.tabs.remove.called).to.be.false;
       expect(browser.tabs.update.called, "stays on that page").to.be.false;
+    });
+  });
+
+  describe("displayConfirmationPage()", () => {
+    it("shows the changes in a page restored after a restart instead of opening another", async () => {
+      browser.runtime.getURL.returns("mockedURL");
+      browser.tabs.update.resolves();
+      browser.tabs.reload.resolves();
+      browser.tabs.remove.resolves();
+      // Forget a page an earlier test opened
+      browser.tabs.get.rejects(new Error("no tab"));
+      await closeConfirmationWindow({ restoreFocus: false });
+      browser.tabs.query.callsFake(async (q) => (q.url === "mockedURL" ? [{ id: 5, url: "mockedURL" }] : []));
+      browser.tabs.create.resetHistory();
+      browser.tabs.reload.resetHistory();
+
+      await displayConfirmationPage({ localChanges: {}, remoteChanges: {}, remoteBookmarks: [] });
+
+      expect(browser.tabs.create.called, "no second page").to.be.false;
+      expect(browser.tabs.reload.calledWith(5)).to.be.true;
     });
   });
 
@@ -2288,6 +2363,26 @@ describe("Background Module", () => {
       puts.length = 0;
       await syncAllBookmarks(config.url, config.username, config.password, false);
       expect(puts, "the next sync finds nothing to do").to.be.empty;
+    });
+
+    it("reads the tree once for a sync with nothing to do, four times for one that applies changes", async () => {
+      const fake = fakeBookmarks({ toolbar_____: [{ title: "a", url: "https://a.ex/" }] }).install(browser.bookmarks);
+      const here = await getLocalBookmarksSnapshot();
+      store.lastSyncedState = here;
+      store.tombstones = [];
+      file = here;
+      browser.bookmarks.getTree.resetHistory();
+
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+      expect(browser.bookmarks.getTree.callCount, "nothing to do").to.equal(1);
+
+      // Another machine added b. Read for the merge, before applying, before
+      // ordering and for what is written.
+      file = [...here, site("b", 1)];
+      browser.bookmarks.getTree.resetHistory();
+      await syncAllBookmarks(config.url, config.username, config.password, false);
+      expect(fake.titles(TB)).to.deep.equal(["a", "b"]);
+      expect(browser.bookmarks.getTree.callCount, "applied").to.equal(4);
     });
 
     it("merges copies that exist already, leaving separators and folders without a name alone", async () => {

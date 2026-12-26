@@ -106,7 +106,7 @@ function rootFolderId(title) {
  *
  * @param {Array|null} state
  * @param {Object} translatedToSync - translated name -> sync name, see
- *   getRootNameMap (empty in an English Firefox)
+ *   rootNameMap (empty in an English Firefox)
  * @returns {Array|null} `state` itself when there is nothing to rename
  */
 function canonicalizeRootNames(state, translatedToSync) {

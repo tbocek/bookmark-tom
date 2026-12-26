@@ -14,7 +14,7 @@ global.movedKeys = syncMod.movedKeys;
 
 const mod = loadModule("src/bookmarks.js");
 const {
-  getRootNameMap,
+  rootNameMap,
   retrieveLocalBookmarks,
   getLocalBookmarksSnapshot,
   loadIdMap,
@@ -1031,21 +1031,21 @@ describe("Bookmarks Module", () => {
     });
 
     it("knows which translated names to rename", async () => {
-      expect(await getRootNameMap()).to.deep.equal({
+      expect(rootNameMap(await browser.bookmarks.getTree())).to.deep.equal({
         "Lesezeichen-Menü": "Bookmarks Menu",
         "Lesezeichen-Symbolleiste": "Bookmarks Toolbar",
         "Weitere Lesezeichen": "Other Bookmarks",
         "Mobile Lesezeichen": "Mobile Bookmarks",
       });
 
-      browser.bookmarks.getTree.resolves([
+      const english = [
         {
           id: "root________",
           title: "",
           children: [{ id: "toolbar_____", title: "Bookmarks Toolbar", children: [] }],
         },
-      ]);
-      expect(await getRootNameMap(), "nothing to rename in English").to.deep.equal({});
+      ];
+      expect(rootNameMap(english), "nothing to rename in English").to.deep.equal({});
     });
 
     it("finds and creates folders under the root folder with the English name", async () => {

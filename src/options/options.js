@@ -253,10 +253,10 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       logs.forEach((log, i) => {
         console.log(`=== SYNC LOG ${i + 1} - ${log.timestamp} ===`);
-        console.log("baseline:", log.baseline);
-        console.log("local:", log.local);
-        console.log("remote:", log.remote);
-        console.log("newState:", log.newState);
+        // Only the newest log keeps the states
+        for (const state of ["baseline", "local", "remote", "newState"]) {
+          if (log[state]) console.log(`${state}:`, log[state]);
+        }
         console.log("--- CHANGES ---");
         console.log("local.ins:", log.changes.localIns);
         console.log("local.del:", log.changes.localDel);
