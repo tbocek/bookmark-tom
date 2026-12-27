@@ -308,7 +308,9 @@ describe("Bookmarks Module", () => {
 
     it("a batch of insertions reads the bookmarks once and creates each folder once", async () => {
       browser.bookmarks.getTree.resetHistory();
+      // The stand-ins for these two read the tree themselves
       browser.bookmarks.getChildren.resolves([]);
+      browser.bookmarks.get.resolves([{ id: "root" }]);
       const insertions = [];
       for (let i = 0; i < 10; i++) {
         const folder = i % 2 ? "Odd" : "Even";
@@ -376,6 +378,28 @@ describe("Bookmarks Module", () => {
       expect(browser.bookmarks.remove.called, "left where the user put it").to.be.false;
       expect(failures).to.be.empty;
       expect(done.deletions, "not recorded as made").to.be.empty;
+    });
+
+    it("does not delete a bookmark the user just renamed or gave another url: its event has not arrived yet", async () => {
+      for (const now of [{ title: "X now" }, { url: "http://x.com/now" }]) {
+        browser.bookmarks.remove.resetHistory();
+        toolbar({ id: "bm1", title: "X", url: "http://x.com" });
+        // Firefox already has it changed; the id map does not
+        browser.bookmarks.get.resolves([
+          { id: "bm1", parentId: "toolbar", title: "X", url: "http://x.com", ...now },
+        ]);
+
+        const done = { deletions: [], insertions: [] };
+        const failures = await modifyLocalBookmarks(
+          [{ title: "X", url: "http://x.com", path: ["Toolbar"], index: 0 }],
+          [],
+          { done },
+        );
+
+        expect(browser.bookmarks.remove.called, JSON.stringify(now)).to.be.false;
+        expect(failures).to.be.empty;
+        expect(done.deletions, "not made").to.be.empty;
+      }
     });
 
     it("moving a bookmark leaves a copy the user just moved elsewhere", async () => {
@@ -786,6 +810,27 @@ describe("Bookmarks Module", () => {
       await modifyLocalBookmarks([], [site("A", 0), site("B", 1)], { interrupted: () => userChanged });
 
       expect(fake.titles(TB)).to.deep.equal(["A"]);
+    });
+
+    it("makes a folder before what it holds, so that a stop after the first step has recorded it", async () => {
+      const fake = fakeBookmarks({ toolbar_____: [{ title: "A", url: "https://A.ex/" }] }).install(browser.bookmarks);
+      let userChanged = false;
+      browser.bookmarks.create.callsFake(async (props) => {
+        const node = await fake.api.create(props);
+        userChanged = true;
+        return node;
+      });
+      const done = { deletions: [], insertions: [] };
+
+      await modifyLocalBookmarks([], [site("n", 0, [TB, "News"]), folder("News", 1)], {
+        done,
+        interrupted: () => userChanged,
+      });
+
+      expect(fake.titles(TB)).to.deep.equal(["A", "News"]);
+      expect(done.insertions).to.deep.equal([folder("News", 1)]);
+      // The fake sends no events: take the one Firefox would send
+      expect(takeOwnEvent("created", fake.idAt(TB, "News"), {})).to.be.true;
     });
 
     it("deleting a bookmark removes all its copies in the folder", async () => {

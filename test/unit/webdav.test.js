@@ -6,7 +6,6 @@ const mod = loadModule("src/webdav.js");
 const {
   WEBDAV_TIMEOUT_MS,
   basicAuthorization,
-  addCacheBuster,
   fetchWebDAV,
   webdavFolderExists,
   updateWebDAV,
@@ -50,22 +49,6 @@ describe("WebDAV Module", () => {
       const headers = headersOf(global.fetch.firstCall);
       expect(headers.get("authorization")).to.equal("Basic " + btoa("user:pass"));
       expect(headers.get("content-type")).to.equal("application/json");
-    });
-  });
-
-  // ============================================
-  // addCacheBuster
-  // ============================================
-
-  describe("addCacheBuster()", () => {
-    it("adds ?cb= to URL without query string", () => {
-      const result = addCacheBuster("http://example.com/bookmarks.json");
-      expect(result).to.match(/^http:\/\/example\.com\/bookmarks\.json\?cb=\d+$/);
-    });
-
-    it("adds &cb= to URL with existing query string", () => {
-      const result = addCacheBuster("http://example.com/bookmarks.json?v=1");
-      expect(result).to.match(/^http:\/\/example\.com\/bookmarks\.json\?v=1&cb=\d+$/);
     });
   });
 
@@ -119,7 +102,9 @@ describe("WebDAV Module", () => {
       });
       const result = await fetchWebDAV(dav("http://example.com/bm.json", "user", "pass"));
       expect(result).to.deep.equal(data);
-      expect(global.fetch.firstCall.args[0], "past any cache").to.match(/^http:\/\/example\.com\/bm\.json\?cb=\d+$/);
+      // The address as it is (a write goes to the same one), past any cache
+      expect(global.fetch.firstCall.args[0]).to.equal("http://example.com/bm.json");
+      expect(global.fetch.firstCall.args[1].cache).to.equal("no-store");
     });
 
     // Callers treat null as "remote is empty" and overwrite it with the local
@@ -135,16 +120,14 @@ describe("WebDAV Module", () => {
       expect(error.message).to.match(pattern);
     }
 
-    it("throws for non-array JSON", async () => {
-      global.fetch.resolves({
-        status: 200,
-        ok: true,
-        text: sinon.stub().resolves('{"key": "value"}'),
-      });
-      await expectRejects(
-        fetchWebDAV(dav("http://example.com/bm.json", "user", "pass")),
-        /not a bookmark list/,
-      );
+    it("throws for JSON that is not a list of entries, and says what to do", async () => {
+      for (const content of ['{"key": "value"}', "[null]", '["a"]']) {
+        global.fetch.resolves({ status: 200, ok: true, text: sinon.stub().resolves(content) });
+        await expectRejects(
+          fetchWebDAV(dav("http://example.com/bm.json", "user", "pass")),
+          /not a bookmark list: check the address, or repair or delete the file/,
+        );
+      }
     });
 
     it("throws for invalid JSON (e.g. an HTML error page)", async () => {
@@ -178,15 +161,14 @@ describe("WebDAV Module", () => {
       );
     });
 
-    it("throws on auth failure", async () => {
-      global.fetch.resolves({
-        status: 401,
-        ok: false,
-      });
-      await expectRejects(
-        fetchWebDAV(dav("http://example.com/bm.json", "user", "pass")),
-        /status: 401/,
-      );
+    it("throws on auth failure, pointing at the login", async () => {
+      for (const status of [401, 403]) {
+        global.fetch.resolves({ status, ok: false });
+        await expectRejects(
+          fetchWebDAV(dav("http://example.com/bm.json", "user", "pass")),
+          new RegExp(`status: ${status} - check username and password`),
+        );
+      }
     });
 
     it("sends credentials: omit", async () => {
@@ -206,7 +188,7 @@ describe("WebDAV Module", () => {
 
   describe("webdavFolderExists()", () => {
     it("asks the server about the folder of the file", async () => {
-      global.fetch.resolves({ ok: false, status: 207 });
+      global.fetch.resolves({ ok: true, status: 207 });
 
       expect(await webdavFolderExists(dav("https://dav.example.com/files/u/bm/bm.json", "user", "pass"))).to.be.true;
       const [url, options] = global.fetch.firstCall.args;
@@ -252,6 +234,20 @@ describe("WebDAV Module", () => {
         expect.fail("Should have thrown");
       } catch (e) {
         expect(e.message).to.include("403");
+      }
+    });
+
+    it("a write into a folder that does not exist says so", async () => {
+      // 409 from Nextcloud and Apache, 404 from others
+      for (const status of [409, 404]) {
+        global.fetch.callsFake(async (url, options) => ({ ok: false, status: options.method === "PUT" ? status : 404 }));
+        let error = null;
+        try {
+          await updateWebDAV(dav("http://example.com/missing/bm.json"), []);
+        } catch (e) {
+          error = e;
+        }
+        expect(error.message).to.include(`${status} - does the folder for the file exist`);
       }
     });
   });
@@ -304,6 +300,12 @@ describe("WebDAV Module", () => {
       serve(after);
       const error = await rejection(updateWebDAVIfUnchanged(dav(url, "u", "p"), before, null));
       expect(error.remoteChanged).to.be.true;
+      expect(puts()).to.be.empty;
+    });
+
+    it("writes nothing when the file holds it already", async () => {
+      serve(after);
+      await updateWebDAVIfUnchanged(dav(url, "u", "p"), after, after);
       expect(puts()).to.be.empty;
     });
 
@@ -473,6 +475,17 @@ describe("WebDAV Module", () => {
       });
     });
 
+    it("drops the spaces around a pasted address or name", async () => {
+      // A read and a write would otherwise go to two addresses
+      browser.storage.sync.get.resolves({
+        webdavUrl: " http://dav.example.com/bm.json \n",
+        webdavUsername: "alice ",
+        webdavPassword: " secret ",
+      });
+      const config = await loadConfig();
+      expect(config).to.include({ url: "http://dav.example.com/bm.json", username: "alice", password: " secret " });
+    });
+
     it("falls back to 'removals' for an unknown confirmMode", async () => {
       browser.storage.sync.get.resolves({ confirmMode: "sometimes" });
       const config = await loadConfig();
@@ -492,36 +505,27 @@ describe("WebDAV Module", () => {
       const config = await loadConfig();
       expect(config.checkInterval).to.equal(1);
     });
+
+    it("keeps the interval within what a timer can take", async () => {
+      // 30 days in milliseconds do not fit a timer's delay: it would fire non-stop
+      browser.storage.sync.get.resolves({ checkIntervalMinutes: "43200" });
+      const { checkInterval } = await loadConfig();
+      expect(checkInterval).to.equal(35791);
+      expect(checkInterval * 60 * 1000).to.be.at.most(2 ** 31 - 1);
+    });
   });
 
   // ============================================
-  // Credentials outside Latin-1
+  // Credentials
   // ============================================
 
   describe("basicAuthorization()", () => {
-    // What the browser's btoa does: throw beyond Latin-1
-    let nodeBtoa;
-    beforeEach(() => {
-      nodeBtoa = global.btoa;
-      global.btoa = (str) => {
-        if (/[^\u0000-\u00ff]/.test(str)) throw new Error("InvalidCharacterError");
-        return Buffer.from(str, "latin1").toString("base64");
-      };
-    });
-    afterEach(() => {
-      global.btoa = nodeBtoa;
-    });
-
-    it("encodes Latin-1 credentials as before", () => {
-      expect(basicAuthorization("jörg", "pässword")).to.equal(
-        "Basic " + Buffer.from("jörg:pässword", "latin1").toString("base64"),
-      );
-    });
-
-    it("sends other characters as UTF-8 instead of failing", () => {
-      expect(basicAuthorization("user", "€uro-пароль-🔑")).to.equal(
-        "Basic " + Buffer.from("user:€uro-пароль-🔑", "utf8").toString("base64"),
-      );
+    it("sends every character as UTF-8, as browsers do", () => {
+      for (const password of ["plain", "pässword", "€uro-пароль-🔑"]) {
+        expect(basicAuthorization("jörg", password)).to.equal(
+          "Basic " + Buffer.from(`jörg:${password}`, "utf8").toString("base64"),
+        );
+      }
     });
   });
 
@@ -557,10 +561,17 @@ describe("WebDAV Module", () => {
       expect(WEBDAV_TIMEOUT_MS).to.equal(30000);
     });
 
+    // What Firefox does when the time is up: the signal is aborted and the
+    // request (or the reading of its body) fails with an AbortError
+    const timeUp = () => {
+      sinon.stub(AbortSignal, "timeout").returns(AbortSignal.abort());
+      const error = new Error("The operation was aborted.");
+      error.name = "AbortError";
+      return error;
+    };
+
     it("says that the server did not answer", async () => {
-      const timeout = new Error("The operation timed out.");
-      timeout.name = "TimeoutError";
-      global.fetch.rejects(timeout);
+      global.fetch.rejects(timeUp());
 
       await expectRejects(
         fetchWebDAV(dav("http://example.com/bm.json", "user", "pass")),
@@ -573,13 +584,12 @@ describe("WebDAV Module", () => {
     });
 
     it("a timeout while reading the body is reported the same way", async () => {
-      const timeout = new Error("The operation timed out.");
-      timeout.name = "TimeoutError";
+      const error = timeUp();
       global.fetch.resolves({
         status: 200,
         ok: true,
         text: async () => {
-          throw timeout;
+          throw error;
         },
       });
 
@@ -587,6 +597,11 @@ describe("WebDAV Module", () => {
         fetchWebDAV(dav("http://example.com/bm.json", "user", "pass")),
         /did not answer/,
       );
+    });
+
+    it("another failure is reported as it is", async () => {
+      global.fetch.rejects(new TypeError("NetworkError when attempting to fetch resource."));
+      await expectRejects(fetchWebDAV(dav("http://example.com/bm.json")), /NetworkError/);
     });
   });
 });

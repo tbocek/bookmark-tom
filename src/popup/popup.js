@@ -53,10 +53,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     } finally {
       syncButton.disabled = false;
       syncSpinner.classList.add("hidden");
-      await syncMessage();
     }
   });
 
+  // Each new status is stored
+  browser.storage.onChanged.addListener(syncMessage);
   await syncMessage();
-  setInterval(syncMessage, 1000);
 });

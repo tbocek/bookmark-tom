@@ -172,6 +172,10 @@ export function fakeBookmarks(content = {}) {
     add(parentId, spec) {
       return add(spec, parentId).id;
     },
+    /** Give an entry another title, as the user would. */
+    rename(id, title) {
+      nodeOf(id).title = title;
+    },
     api,
   };
 }

@@ -61,6 +61,7 @@ global.browser = {
   },
   notifications: {
     create: sinon.stub().resolves(),
+    getAll: sinon.stub().resolves({}),
     onClicked: {
       addListener: sinon.stub(),
     },

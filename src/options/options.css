@@ -145,9 +145,18 @@ input::placeholder {
     box-shadow: var(--shadow);
 }
 
-/* Opaque in dark mode too, since content scrolls underneath */
+/* Opaque in dark mode too, since content scrolls underneath. It leaves after
+   a while, so that it does not stay over the buttons; an error stays. */
 #status {
     background: color-mix(in srgb, var(--add) 14%, var(--surface));
+    animation: leave 0.4s 8s forwards;
+}
+
+@keyframes leave {
+    to {
+        opacity: 0;
+        visibility: hidden;
+    }
 }
 
 #error {

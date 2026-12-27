@@ -24,10 +24,11 @@ document.addEventListener("DOMContentLoaded", () => {
   /** The settings in the form, as stored (and downloaded). */
   function formConfig() {
     return {
-      webdavUrl: webdavUrlInput.value,
-      webdavUsername: usernameInput.value,
+      webdavUrl: webdavUrlInput.value.trim(),
+      webdavUsername: usernameInput.value.trim(),
       webdavPassword: passwordInput.value,
-      checkIntervalMinutes: checkIntervalMinutesInput.value,
+      // As a number of minutes ("1e3" is 1000 to the field)
+      checkIntervalMinutes: String(checkIntervalMinutesInput.valueAsNumber || ""),
       confirmMode: confirmModeSelect.value,
     };
   }
@@ -36,7 +37,8 @@ document.addEventListener("DOMContentLoaded", () => {
     webdavUrlInput.value = config.webdavUrl || "";
     usernameInput.value = config.webdavUsername || "";
     passwordInput.value = config.webdavPassword || "";
-    checkIntervalMinutesInput.value = config.checkIntervalMinutes || "";
+    // What the timer takes of it (earlier versions stored any text)
+    checkIntervalMinutesInput.value = parseInt(config.checkIntervalMinutes, 10) || "";
     confirmModeSelect.value =
       config.confirmMode === "always" ? "always" : "removals";
   }
@@ -64,22 +66,35 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  /** formConfig(), refusing what the sync could not use. */
+  function checkedConfig() {
+    const config = formConfig();
+    if (config.webdavUrl && !/^https?:\/\//i.test(config.webdavUrl)) {
+      throw new Error("The WebDAV URL must start with https:// or http://");
+    }
+    if (!checkIntervalMinutesInput.checkValidity()) {
+      throw new Error("Check every: a whole number of minutes from 1 to 35791");
+    }
+    return config;
+  }
+
   async function storeConfiguration() {
-    await browser.storage.sync.set(formConfig());
+    await browser.storage.sync.set(checkedConfig());
   }
 
   testButton.addEventListener("click", async () => {
     statusDiv.innerText = "";
     errorDiv.textContent = "";
 
-    const server = {
-      url: webdavUrlInput.value,
-      username: usernameInput.value,
-      password: passwordInput.value,
-    };
-
     try {
+      testButton.disabled = true;
       spinner.classList.remove("hidden");
+      const config = checkedConfig();
+      const server = {
+        url: config.webdavUrl,
+        username: config.webdavUsername,
+        password: config.webdavPassword,
+      };
       if (!server.url) {
         throw new Error("Enter the WebDAV URL");
       }
@@ -95,12 +110,14 @@ document.addEventListener("DOMContentLoaded", () => {
         }
         note = " The file does not exist yet: the first sync creates it.";
       }
-      await storeConfiguration();
+      // What was tested: the form may have been edited meanwhile
+      await browser.storage.sync.set(config);
       statusDiv.innerText = `Connection successfully tested.${note} Configuration saved.`;
     } catch (error) {
       console.error(error);
       errorDiv.textContent = `Error: ${error.message}`;
     } finally {
+      testButton.disabled = false;
       spinner.classList.add("hidden");
     }
   });
@@ -127,6 +144,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const file = event.target.files[0];
       const reader = new FileReader();
       reader.onload = () => {
+        statusDiv.innerText = "";
+        errorDiv.textContent = "";
         let config;
         try {
           config = JSON.parse(reader.result);
@@ -145,8 +164,6 @@ document.addEventListener("DOMContentLoaded", () => {
           errorDiv.textContent = `Error: ${file.name} is not a configuration file`;
           return;
         }
-        statusDiv.innerText = "";
-        errorDiv.textContent = "";
         fillForm(config);
         storeConfiguration().then(
           () => {
@@ -168,6 +185,7 @@ document.addEventListener("DOMContentLoaded", () => {
     errorDiv.textContent = "";
 
     try {
+      clearTombstonesButton.disabled = true;
       const result = await browser.runtime.sendMessage({
         command: "clearRemoteTombstones",
         maxAgeDays,
@@ -181,6 +199,8 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     } catch (error) {
       errorDiv.textContent = `Failed to clear tombstones: ${error.message}`;
+    } finally {
+      clearTombstonesButton.disabled = false;
     }
   });
 
@@ -198,7 +218,12 @@ document.addEventListener("DOMContentLoaded", () => {
     forcePushLabel.textContent = forcePushIdleText;
   }
 
-  forcePushButton.addEventListener("click", async () => {
+  // Neither the second click of a double click nor a held key confirms
+  forcePushButton.addEventListener("keydown", (event) => {
+    if (event.repeat) event.preventDefault();
+  });
+  forcePushButton.addEventListener("click", async (event) => {
+    if (event.detail > 1) return;
     if (!forcePushDisarm) {
       forcePushButton.classList.add("armed");
       forcePushLabel.textContent = "Click again to overwrite WebDAV";

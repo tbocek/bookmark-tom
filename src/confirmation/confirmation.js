@@ -407,7 +407,12 @@ document.addEventListener("DOMContentLoaded", async function () {
   const forcePushIdleText = forcePushLabel.textContent;
   let forcePushDisarm = null;
 
-  forcePushButton.addEventListener("click", async function () {
+  // Neither the second click of a double click nor a held key confirms
+  forcePushButton.addEventListener("keydown", (event) => {
+    if (event.repeat) event.preventDefault();
+  });
+  forcePushButton.addEventListener("click", async function (event) {
+    if (event.detail > 1) return;
     if (!forcePushDisarm) {
       forcePushButton.classList.add("armed");
       forcePushLabel.textContent = "Click again to overwrite WebDAV";

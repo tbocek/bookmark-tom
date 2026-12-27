@@ -46,6 +46,7 @@ global.webdavFile = webdavMod.webdavFile;
 global.updateWebDAV = webdavMod.updateWebDAV;
 global.createRemoteChangedError = webdavMod.createRemoteChangedError;
 global.isRemoteUnchanged = webdavMod.isRemoteUnchanged;
+global.sameContent = webdavMod.sameContent;
 global.updateWebDAVIfUnchanged = webdavMod.updateWebDAVIfUnchanged;
 global.loadConfig = webdavMod.loadConfig;
 
@@ -64,7 +65,8 @@ global.updateIdMap = bookmarksMod.updateIdMap;
 global.modifyLocalBookmarks = bookmarksMod.modifyLocalBookmarks;
 global.applyFailure = bookmarksMod.applyFailure;
 global.arrangeFolders = bookmarksMod.arrangeFolders;
-global.removeIfStillIn = bookmarksMod.removeIfStillIn;
+global.removeIfUnchanged = bookmarksMod.removeIfUnchanged;
+global.isUnchanged = bookmarksMod.isUnchanged;
 global.loadIdMap = bookmarksMod.loadIdMap;
 global.recordBookmarkEvent = bookmarksMod.recordBookmarkEvent;
 global.childKey = bookmarksMod.childKey;
@@ -83,6 +85,7 @@ const {
   applySync,
   syncAllBookmarks,
   queueBookmarkEvent,
+  recordWaiting,
   displayConfirmationPage,
   closeConfirmationWindow,
   removeDuplicateBookmarks,
@@ -437,6 +440,54 @@ describe("Background Module", () => {
 
       await removeDuplicateBookmarks("bm1");
 
+      expect(browser.bookmarks.remove.called).to.be.false;
+    });
+
+    // The merge at startup: no copy the user just touched, the first is kept
+    const mergeAtStartup = async (children) => {
+      const toolbar = { id: "toolbar", title: "Toolbar", children };
+      browser.bookmarks.getTree.resolves([{ id: "root", title: "", children: [toolbar] }]);
+      browser.bookmarks.getSubTree.resolves([{ ...toolbar, children: [] }]);
+      await removeAllDuplicates();
+    };
+
+    it("leaves both when either copy got another title or url after the folder was read", async () => {
+      const copy = (id) => ({ id, title: "X", url: "http://x.com" });
+      const folder = [copy("bm1"), copy("bm2"), copy("bm3")];
+      const changes = [
+        ["the copy to remove was renamed", "bm2", { title: "X2" }, ["bm3"]],
+        ["the copy to remove got another url", "bm2", { url: "http://x.com/2" }, ["bm3"]],
+        // bm2 is the first of the copies that are left
+        ["the kept copy was renamed", "bm1", { title: "X2" }, ["bm3"]],
+        ["the kept copy went to another folder", "bm1", { parentId: "other" }, ["bm3"]],
+      ];
+      for (const [what, changed, now, removed] of changes) {
+        browser.bookmarks.remove.resetHistory();
+        browser.bookmarks.getChildren.resolves(folder);
+        browser.bookmarks.get.callsFake(async (id) => [
+          { ...copy(id), parentId: "toolbar", ...(id === changed ? now : {}) },
+        ]);
+
+        await mergeAtStartup(folder);
+
+        expect(browser.bookmarks.remove.getCalls().map((c) => c.args[0]), what).to.deep.equal(removed);
+      }
+    });
+
+    it("leaves a folder with its contents when it was renamed after the folder was read", async () => {
+      const folders = [
+        { id: "f1", title: "Folder", children: [] },
+        { id: "f2", title: "Folder", children: [] },
+      ];
+      browser.bookmarks.getChildren.withArgs("toolbar").resolves(folders);
+      browser.bookmarks.getChildren.withArgs("f2").resolves([{ id: "child1", title: "A", url: "http://a.com" }]);
+      browser.bookmarks.get.callsFake(async (id) => [
+        { id, title: id === "f2" ? "Folder renamed" : "Folder", parentId: "toolbar" },
+      ]);
+
+      await mergeAtStartup(folders);
+
+      expect(browser.bookmarks.move.called, "contents stay").to.be.false;
       expect(browser.bookmarks.remove.called).to.be.false;
     });
 
@@ -904,8 +955,10 @@ describe("Background Module", () => {
     });
 
     it("Proceed writes to WebDAV when the remote is unchanged", async () => {
-      await displayConfirmationPage({ localChanges: noChanges, remoteChanges: noChanges, remoteBookmarks: snapshot, pendingNewState: snapshot });
-      serveReads(snapshot);
+      // WebDAV lacks X, which this browser has
+      const remote = snapshot.slice(0, 2);
+      await displayConfirmationPage({ localChanges: noChanges, remoteChanges: noChanges, baseline: remote, remoteBookmarks: remote, pendingNewState: snapshot });
+      serveReads(remote);
 
       await handleSync(config);
 
@@ -1079,7 +1132,7 @@ describe("Background Module", () => {
         .map((c) => c.args[0].message)
         .filter(Boolean);
 
-    function setup({ tree, baseline, remote, confirmMode }) {
+    function setup({ tree, baseline, remote }) {
       // Not reset by the top-level beforeEach; earlier tests opened tabs
       browser.tabs.create.reset();
       browser.notifications.create.reset();
@@ -1090,7 +1143,6 @@ describe("Background Module", () => {
       browser.tabs.update.resolves();
       browser.tabs.remove.resolves();
       browser.storage.local.remove.resolves();
-      browser.storage.sync.get.resolves(confirmMode ? { confirmMode } : {});
       browser.bookmarks.getTree.resolves(tree);
       browser.storage.local.get.resolves({ lastSyncedState: baseline, tombstones: [] });
       serve(remote);
@@ -1269,10 +1321,9 @@ describe("Background Module", () => {
         tree: treeWith(node("x", "X", "http://x.com", 0), node("y", "Y", "http://y.com", 1)),
         baseline: base,
         remote: base,
-        confirmMode: "always",
       });
 
-      await syncAllBookmarks(config, false);
+      await syncAllBookmarks({ ...config, confirmMode: "always" }, false);
 
       expect(browser.tabs.create.calledOnce).to.be.true;
       expect(putCalls()).to.be.empty;
@@ -1360,6 +1411,29 @@ describe("Background Module", () => {
       expect(data.tombstones.every((t) => t.deleted && t.path[0] === "Toolbar")).to.be.true;
     });
 
+    it("a deletion that waits behind a sync is stored at once, and recorded when Firefox starts again", async () => {
+      const data = realisticStorage({ tombstones: [] });
+      // A sync waits for WebDAV
+      let finish;
+      const sync = runExclusive(() => new Promise((resolve) => (finish = resolve)));
+
+      const recording = onRemoved(...removal("a", "A"));
+      await tick();
+      await tick();
+      expect(data.tombstones, "not recorded yet").to.be.empty;
+      expect(data.waitingTombstones.map((t) => t.title)).to.deep.equal(["A"]);
+
+      // Firefox closes here and starts again
+      await recordWaiting(data.waitingTombstones);
+      expect(data.tombstones.map((t) => t.title)).to.deep.equal(["A"]);
+
+      // Had it stayed open: recorded once, nothing left waiting
+      finish();
+      await Promise.all([sync, recording]);
+      expect(data.tombstones.map((t) => t.title)).to.deep.equal(["A"]);
+      expect(data.waitingTombstones).to.be.empty;
+    });
+
     it("a move and a removal right after it each leave the place they took away", async () => {
       const data = realisticStorage({ tombstones: [] });
 
@@ -1391,6 +1465,32 @@ describe("Background Module", () => {
       await onMoved("n", { parentId: "fa", index: 1, oldParentId: "fb", oldIndex: 0 });
 
       expect(data.tombstones.map((t) => `${t.path.join("/")}/${t.title}`)).to.deep.equal(["Toolbar/B/N"]);
+    });
+
+    it("a rename the tree already shows when its event arrives leaves a tombstone for the old name", async () => {
+      const data = realisticStorage({ tombstones: [] });
+      const onChanged = queueBookmarkEvent("changed");
+      // Firefox answers the read with A already renamed, and sends the event
+      // of the rename before it answers the next call
+      const renamed = tree();
+      renamed[0].children[0].children[0].title = "A2";
+      browser.bookmarks.getTree.resolves(renamed);
+      let recording;
+      browser.bookmarks.get.callsFake(async () => {
+        recording = onChanged("a", { title: "A2", url: "http://a.com" });
+        return [{ id: "root" }];
+      });
+
+      await loadIdMap();
+      await recording;
+      // The new map has the new name
+      browser.bookmarks.get.rejects(new Error("Bookmark not found"));
+      await onRemoved(...removal("a", "A2"));
+
+      expect(data.tombstones.map((t) => `${t.path.join("/")}/${t.title}`)).to.deep.equal([
+        "Toolbar/A",
+        "Toolbar/A2",
+      ]);
     });
 
     it("a move within its folder is not checked for copies, a move to another folder is", async () => {
@@ -1517,7 +1617,8 @@ describe("Background Module", () => {
       await new Promise((resolve) => setImmediate(resolve));
       await runExclusive(() => {});
 
-      expect(messages().some((m) => m.includes("waiting for your confirmation"))).to.be.true;
+      expect(messages().pop()).to.include("wait for your confirmation");
+      expect(browser.browserAction.setBadgeText.lastCall.args[0], "marked on the toolbar button").to.deep.equal({ text: "?" });
       expect(browser.notifications.create.called, "notification").to.be.true;
       expect(browser.tabs.create.called, "no tab").to.be.false;
     });
@@ -1548,6 +1649,49 @@ describe("Background Module", () => {
       browser.tabs.query.resolves([{ id: 5, url: "mockedURL" }]);
       await syncAllBookmarks(config, true);
       expect(browser.notifications.create.calledTwice, "a notification despite the restored page").to.be.true;
+    });
+
+    it("asks with one notification until it is answered, and a click shows the latest changes", async () => {
+      const tree = (...titles) => [
+        { id: "root", title: "", children: [{ id: "tb", title: "Toolbar", index: 0, children: titles.map(node) }] },
+      ];
+      // Another machine deleted X: removing it here needs confirmation
+      browser.bookmarks.getTree.resolves(tree("X"));
+      serve([root, toolbar, { ...entry("X", 0), deleted: true, deletedAt: 1 }]);
+      browser.notifications.create.reset();
+      browser.notifications.create.resolves();
+      browser.notifications.getAll.resolves({});
+      const onMessage = browser.runtime.onMessage.addListener.lastCall.args[0];
+      await onMessage({ command: "cancel" }, {});
+
+      await syncAllBookmarks(config, true);
+      expect(browser.notifications.create.calledOnce, "asks").to.be.true;
+
+      // The timer finds changes again while the notification is still there
+      browser.notifications.getAll.resolves({ "bookmark-sync": {} });
+      browser.bookmarks.getTree.resolves(tree("X", "Y"));
+      await syncAllBookmarks(config, true);
+      expect(browser.notifications.create.calledOnce, "not again while it is there").to.be.true;
+
+      // A click on it shows what the latest sync found
+      const onClicked = browser.notifications.onClicked.addListener.lastCall.args[0];
+      onClicked("bookmark-sync");
+      await runExclusive(() => {});
+      expect(browser.tabs.create.calledOnce, "the page opens").to.be.true;
+      const shown = await onMessage({ command: "getConfirmationData" }, {});
+      expect(shown.remoteChanges.insertions.map((b) => b.title), "the later sync's changes").to.deep.equal(["Y"]);
+      await onMessage({ command: "cancel" }, {});
+
+      // Closed without a click: the next sync asks again
+      browser.notifications.getAll.resolves({});
+      await syncAllBookmarks(config, true);
+      expect(browser.notifications.create.calledTwice, "again once it is gone").to.be.true;
+
+      // Firefox cannot tell: ask rather than stay silent
+      browser.notifications.getAll.rejects(new Error("no answer"));
+      await syncAllBookmarks(config, true);
+      expect(browser.notifications.create.calledThrice, "asks when it cannot tell").to.be.true;
+      browser.notifications.getAll.resolves({});
     });
 
     it("the confirmation page gets the changes it shows, not the states behind them", async () => {
@@ -1831,6 +1975,7 @@ describe("Background Module", () => {
       try {
         await applySync(config, {
           localChanges: none,
+          baseline: base,
           remoteBookmarks: base,
           pendingNewState: [...base, v],
         });
@@ -1840,7 +1985,7 @@ describe("Background Module", () => {
 
       expect(error && error.remoteChanged, String(error)).to.be.true;
       const tombstoneWrites = browser.storage.local.set.getCalls().filter((c) => "tombstones" in c.args[0]);
-      expect(tombstoneWrites, "local tombstones untouched").to.be.empty;
+      for (const write of tombstoneWrites) expect(write.args[0].tombstones, "V stays deleted here").to.deep.equal([v]);
     });
   });
 
@@ -1869,6 +2014,28 @@ describe("Background Module", () => {
 
       expect(browser.tabs.remove.calledWith(1)).to.be.true;
       expect(browser.tabs.update.calledWith(7, { active: true })).to.be.true;
+    });
+
+    it("goes back to the tab a later Sync now came from", async () => {
+      browser.tabs.get.withArgs(1).resolves({ id: 1, url: pageUrl });
+      // The page is open; the user is on tab 8 now and syncs again
+      browser.tabs.query.callsFake(async (q) => (q.url ? [{ id: 1, url: pageUrl }] : [{ id: 8 }]));
+      await displayConfirmationPage({ localChanges: {}, remoteChanges: {}, remoteBookmarks: [] });
+      browser.tabs.update.resetHistory();
+
+      await closeConfirmationWindow();
+
+      expect(browser.tabs.update.calledWith(8, { active: true })).to.be.true;
+    });
+
+    it("goes nowhere once the user closed the page", async () => {
+      const onRemoved = browser.tabs.onRemoved.addListener.lastCall.args[0];
+      onRemoved(1);
+
+      await closeConfirmationWindow();
+
+      expect(browser.tabs.remove.called).to.be.false;
+      expect(browser.tabs.update.called, "stays where the user is").to.be.false;
     });
 
     it("leaves the tab alone when the user opened another page in it", async () => {
@@ -1907,9 +2074,16 @@ describe("Background Module", () => {
       { title: "", path: [] },
       { title: "Toolbar", index: 0, path: [] },
     ];
+    // WebDAV still has a bookmark that was deleted here: Proceed writes
+    const remote = [...snapshot, { title: "Old", index: 0, path: ["Toolbar"], url: "http://old.com" }];
     const noChanges = { insertions: [], deletions: [], updates: [] };
     const putCalls = () =>
       global.fetch.getCalls().filter((c) => c.args[1] && c.args[1].method === "PUT");
+    const serve = (file) =>
+      global.fetch.callsFake(async (url, opts) => {
+        if (opts && opts.method === "PUT") return { ok: true, status: 201 };
+        return { status: 200, ok: true, text: async () => JSON.stringify(file) };
+      });
 
     beforeEach(() => {
       browser.runtime.getURL.returns("mockedURL");
@@ -1923,14 +2097,11 @@ describe("Background Module", () => {
         { id: "root", title: "", children: [{ id: "tb", title: "Toolbar", index: 0, children: [] }] },
       ]);
       browser.storage.local.get.resolves({ lastSyncedState: snapshot, tombstones: [] });
-      global.fetch.callsFake(async (url, opts) => {
-        if (opts && opts.method === "PUT") return { ok: true, status: 201 };
-        return { status: 200, ok: true, text: async () => JSON.stringify(snapshot) };
-      });
+      serve(remote);
     });
 
     const showPage = () =>
-      displayConfirmationPage({ localChanges: noChanges, remoteChanges: noChanges, remoteBookmarks: snapshot, pendingNewState: snapshot });
+      displayConfirmationPage({ localChanges: noChanges, remoteChanges: noChanges, baseline: remote, remoteBookmarks: remote, pendingNewState: snapshot });
 
     it("applies only the changes its page shows: a page with older ones is reloaded", async () => {
       const onMessage = browser.runtime.onMessage.addListener.lastCall.args[0];
@@ -1959,6 +2130,7 @@ describe("Background Module", () => {
       await showPage();
       browser.tabs.remove.resetHistory();
       browser.tabs.update.resetHistory();
+      serve(snapshot);
 
       await syncAllBookmarks(config, true);
 
@@ -1987,7 +2159,7 @@ describe("Background Module", () => {
           insertions: [{ title: "Y", url: "http://y.com", path: ["Toolbar"], index: 0 }],
         },
         remoteChanges: noChanges,
-        remoteBookmarks: snapshot,
+        remoteBookmarks: remote,
         pendingNewState: snapshot,
       });
       browser.bookmarks.create.rejects(new Error("parentGuid must be a folder"));
@@ -2018,7 +2190,7 @@ describe("Background Module", () => {
       global.fetch.callsFake(async (url, opts) => {
         if (!online) throw new TypeError("NetworkError when attempting to fetch resource.");
         if (opts && opts.method === "PUT") return { ok: true, status: 201 };
-        return { status: 200, ok: true, text: async () => JSON.stringify(snapshot) };
+        return { status: 200, ok: true, text: async () => JSON.stringify(remote) };
       });
 
       const failed = await handleSync(config);
@@ -2292,6 +2464,7 @@ describe("Background Module", () => {
     let failPut;
     let loseAnswer;
     let duringPut;
+    let onRequest;
     const puts = [];
 
     beforeEach(() => {
@@ -2304,7 +2477,9 @@ describe("Background Module", () => {
         return result;
       });
       browser.storage.local.set.callsFake(async (values) => Object.assign(store, values));
-      browser.storage.local.remove.resolves();
+      browser.storage.local.remove.callsFake(async (keys) => {
+        for (const key of [].concat(keys)) delete store[key];
+      });
       browser.storage.sync.get.resolves({});
       browser.runtime.getURL.returns("moz-extension://id/confirmation/confirmation.html");
       browser.tabs.query.resolves([]);
@@ -2317,7 +2492,9 @@ describe("Background Module", () => {
       file = undefined;
       puts.length = 0;
       duringPut = async () => {};
+      onRequest = () => {};
       global.fetch.callsFake(async (url, options) => {
+        onRequest();
         if (options && options.method === "PUT") {
           await duringPut();
           if (failPut) return { ok: false, status: 500 };
@@ -2343,6 +2520,101 @@ describe("Background Module", () => {
       await syncAllBookmarks(config, false);
       expect(puts, "nothing to do").to.have.lengthOf(1);
       expect(store.baselineAgreedWith).to.equal(webdavFile(config));
+    });
+
+    it("a sync that only changes this browser writes nothing to WebDAV", async () => {
+      const tree = fakeBookmarks({ toolbar_____: [{ title: "X", url: "https://X.ex/" }] }).install(browser.bookmarks);
+      await loadIdMap();
+      await syncAllBookmarks(config, false);
+      // Another machine added Y after X and wrote the file as this one would
+      const y = { title: "Y", index: 1, path: [TB], url: "https://Y.ex/" };
+      file = file.flatMap((entry) => (entry.title === "X" ? [entry, y] : [entry]));
+      puts.length = 0;
+
+      await syncAllBookmarks(config, false);
+
+      expect(tree.titles("toolbar_____")).to.deep.equal(["X", "Y"]);
+      expect(puts, "the file holds it already").to.be.empty;
+      expect(store.lastSyncedState.map((b) => b.title)).to.include("Y");
+    });
+
+    it("a file that is gone from the server is written again with the tombstones stored here, a new file without", async () => {
+      fakeBookmarks({ toolbar_____: [{ title: "Keep", url: "https://Keep.ex/" }] }).install(browser.bookmarks);
+      await loadIdMap();
+      const deleted = (title) => ({ ...site(title, 0), deleted: true, deletedAt: 1 });
+      store.lastSyncedState = await getLocalBookmarksSnapshot();
+      store.baselineAgreedWith = webdavFile(config);
+      // Old was deleted and synced; Keep was deleted once and is back
+      store.tombstones = [deleted("Old"), deleted("Keep")];
+      const written = () => ({
+        bookmarks: file.filter((b) => b.url && !b.deleted).map((b) => b.title),
+        tombstones: file.filter((b) => b.deleted).map((b) => b.title),
+      });
+
+      // Someone deleted the file on the server
+      file = undefined;
+      await syncAllBookmarks(config, false);
+      expect(written()).to.deep.equal({ bookmarks: ["Keep"], tombstones: ["Old"] });
+
+      // Another address: these tombstones are not that file's
+      const other = { ...config, url: "http://dav/other.json" };
+      file = undefined;
+      await syncAllBookmarks(other, false);
+      expect(written()).to.deep.equal({ bookmarks: ["Keep"], tombstones: [] });
+      expect(store.tombstones, "nor kept for it").to.be.empty;
+
+      // That file is gone too: still none
+      file = undefined;
+      await syncAllBookmarks(other, false);
+      expect(written()).to.deep.equal({ bookmarks: ["Keep"], tombstones: [] });
+    });
+
+    it("a file at another address that holds the same bookmarks replaces the tombstones stored here with its own", async () => {
+      fakeBookmarks({ toolbar_____: [{ title: "Keep", url: "https://Keep.ex/" }] }).install(browser.bookmarks);
+      await loadIdMap();
+      const deleted = (title) => ({ ...site(title, 0), deleted: true, deletedAt: 1 });
+      const here = await getLocalBookmarksSnapshot();
+      store.lastSyncedState = here;
+      store.baselineAgreedWith = webdavFile({ ...config, url: "http://dav/before.json" });
+      store.tombstones = [deleted("Old")];
+      file = [...here, deleted("Theirs")];
+
+      await syncAllBookmarks(config, false);
+      expect(puts, "nothing to write").to.be.empty;
+      expect(store.baselineAgreedWith).to.equal(webdavFile(config));
+      expect(store.tombstones.map((t) => t.title)).to.deep.equal(["Theirs"]);
+
+      // The file disappears: what is written again is its own
+      file = undefined;
+      await syncAllBookmarks(config, false);
+      expect(file.filter((b) => b.deleted).map((b) => b.title)).to.deep.equal(["Theirs"]);
+    });
+
+    it("keeps the tombstones of what another machine deleted and this browser never had, for a file that disappears", async () => {
+      fakeBookmarks({ toolbar_____: [{ title: "Keep", url: "https://Keep.ex/" }] }).install(browser.bookmarks);
+      await loadIdMap();
+      const here = await getLocalBookmarksSnapshot();
+      store.lastSyncedState = here;
+      store.baselineAgreedWith = webdavFile(config);
+      store.tombstones = [];
+      // Another machine added Y and deleted it again
+      file = [...here, { ...site("Y", 1), deleted: true, deletedAt: 1 }];
+      const tombstoneWrites = () =>
+        browser.storage.local.set.getCalls().filter((c) => "tombstones" in c.args[0]).length;
+
+      await syncAllBookmarks(config, false);
+      expect(puts, "nothing to write").to.be.empty;
+      expect(store.tombstones.map((t) => t.title)).to.deep.equal(["Y"]);
+
+      // Stored once, not at every sync
+      const writes = tombstoneWrites();
+      await syncAllBookmarks(config, false);
+      expect(tombstoneWrites()).to.equal(writes);
+
+      // A machine that still has Y must not bring it back
+      file = undefined;
+      await syncAllBookmarks(config, false);
+      expect(file.filter((b) => b.deleted).map((b) => b.title)).to.deep.equal(["Y"]);
     });
 
     it("a bookmark the user moves while the sync writes it to WebDAV does not come back at its old place", async () => {
@@ -2385,7 +2657,77 @@ describe("Background Module", () => {
       }
     });
 
-    it("a bookmark pushed by a write whose answer got lost stays deleted when the user deletes it", async () => {
+    it("a bookmark the user renames right before the sync reads the bookmarks keeps only its new name", async () => {
+      const clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const onChanged = queueBookmarkEvent("changed");
+      const sync = () => runExclusive(() => syncAllBookmarks(config, false));
+      try {
+        // Once for each time the sync reads the bookmarks, and once more
+        let read = 0;
+        let renamed;
+        do {
+          read++;
+          renamed = false;
+          const fake = fakeBookmarks({
+            toolbar_____: [
+              { title: "X", url: "https://X.ex/" },
+              { title: "Y", url: "https://Y.ex/" },
+            ],
+          }).install(browser.bookmarks);
+          await loadIdMap();
+          // Y is new here: the sync pushes it
+          const synced = (await getLocalBookmarksSnapshot()).filter((b) => b.title !== "Y");
+          store = { lastSyncedState: synced, baselineAgreedWith: webdavFile(config), tombstones: [] };
+          file = synced;
+
+          // Firefox answers the read with the new name, and sends the event of
+          // the rename later: before it answers the next bookmarks call
+          const x = fake.idAt(TB, "X");
+          let eventOnItsWay = false;
+          let recording;
+          const eventArrives = () => {
+            if (!eventOnItsWay) return;
+            eventOnItsWay = false;
+            recording = onChanged(x, { title: "X2", url: "https://X.ex/" });
+          };
+          let reads = 0;
+          let firstSync = true;
+          for (const name of Object.keys(fake.api)) {
+            browser.bookmarks[name].callsFake(async (...args) => {
+              eventArrives();
+              if (firstSync && name === "getTree" && ++reads === read) {
+                fake.rename(x, "X2");
+                eventOnItsWay = true;
+                renamed = true;
+              }
+              return fake.api[name](...args);
+            });
+          }
+          // A request to WebDAV takes longer than the event
+          onRequest = eventArrives;
+
+          await sync();
+          firstSync = false;
+          eventArrives();
+          await recording;
+          await sync();
+          await sync();
+
+          if (renamed) {
+            const where = `renamed before read ${read}`;
+            expect(fake.titles(TB), where).to.deep.equal(["X2", "Y"]);
+            const active = file.filter((b) => b.url && !b.deleted).map((b) => b.title);
+            expect(active.sort(), where).to.deep.equal(["X2", "Y"]);
+          }
+        } while (renamed);
+        expect(read - 1, "reads of the bookmarks in a sync that applies changes").to.be.above(2);
+      } finally {
+        clock.restore();
+      }
+    });
+
+    for (const checked of [true, false]) {
+    it(`a bookmark pushed by a write whose answer got lost stays deleted when the user deletes it${checked ? "" : ", also when the file cannot be checked afterwards"}`, async () => {
       const clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
         const fake = fakeBookmarks({
@@ -2402,9 +2744,15 @@ describe("Background Module", () => {
         store.tombstones = [];
         file = synced;
         loseAnswer = true;
+        if (!checked) {
+          onRequest = () => {
+            if (puts.length > 0) throw new TypeError("NetworkError when attempting to fetch resource.");
+          };
+        }
         const result = await syncAllBookmarks(config, false);
         loseAnswer = false;
-        expect(result.success, "stored, so written").to.be.true;
+        onRequest = () => {};
+        expect(result.success, "stored, so written").to.equal(checked);
 
         // The user deletes Z before the next sync
         const z = fake.idAt(TB, "Z");
@@ -2421,6 +2769,224 @@ describe("Background Module", () => {
       } finally {
         clock.restore();
       }
+    });
+    }
+
+    for (const since of ["", ", also when another machine wrote since"]) {
+    it(`a bookmark moved away by a write whose answer got lost is kept when the user moves it back${since}`, async () => {
+      const clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const fake = fakeBookmarks({
+          toolbar_____: ["K", "X"].map((t) => ({ title: t, url: `https://${t}.ex/` })),
+        }).install(browser.bookmarks);
+        await loadIdMap();
+        const synced = await getLocalBookmarksSnapshot();
+        store.lastSyncedState = synced;
+        store.baselineAgreedWith = webdavFile(config);
+        store.tombstones = [];
+        file = synced;
+        const x = fake.idAt(TB, "X");
+        // The fake sends no events: drop what earlier tests left registered
+        while (takeOwnEvent("moved", x, {})) {}
+
+        // The user moves X to Other Bookmarks. The sync pushes that; WebDAV
+        // stores it, the answer and the check after it are lost.
+        await fake.api.move(x, { parentId: "unfiled_____" });
+        await queueBookmarkEvent("moved")(x, { parentId: "unfiled_____", oldParentId: "toolbar_____", index: 0, oldIndex: 1 });
+        loseAnswer = true;
+        onRequest = () => {
+          if (puts.length > 0) throw new TypeError("NetworkError when attempting to fetch resource.");
+        };
+        expect((await syncAllBookmarks(config, false)).success).to.be.false;
+        loseAnswer = false;
+        onRequest = () => {};
+        expect(file.some((b) => b.deleted && b.title === "X" && b.path[0] === TB), "stored").to.be.true;
+        if (since) file = [...file, { title: "Q", url: "https://Q.ex/", path: ["Bookmarks Menu"], index: 0 }];
+
+        // Before the next sync the user moves X back
+        await fake.api.move(x, { parentId: "toolbar_____" });
+        await queueBookmarkEvent("moved")(x, { parentId: "toolbar_____", oldParentId: "unfiled_____", index: 1, oldIndex: 0 });
+        await syncAllBookmarks(config, false);
+
+        expect(fake.titles(TB)).to.deep.equal(["K", "X"]);
+        const active = file.filter((b) => b.url && !b.deleted).map((b) => `${b.path.join("/")}/${b.title}`);
+        expect(active.filter((b) => !b.endsWith("/Q"))).to.deep.equal([`${TB}/K`, `${TB}/X`]);
+      } finally {
+        clock.restore();
+      }
+    });
+    }
+
+    it("what a write whose answer got lost added stays deleted when the user deletes it, also when another machine wrote since", async () => {
+      const clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const fake = fakeBookmarks({
+          toolbar_____: ["K", "Z"].map((t) => ({ title: t, url: `https://${t}.ex/` })),
+        }).install(browser.bookmarks);
+        await loadIdMap();
+        // Z is new here: the sync pushes it, WebDAV stores it, the answer and
+        // the check after it are lost
+        const synced = (await getLocalBookmarksSnapshot()).filter((b) => b.title !== "Z");
+        store.lastSyncedState = synced;
+        store.baselineAgreedWith = webdavFile(config);
+        store.tombstones = [];
+        file = synced;
+        loseAnswer = true;
+        onRequest = () => {
+          if (puts.length > 0) throw new TypeError("NetworkError when attempting to fetch resource.");
+        };
+        expect((await syncAllBookmarks(config, false)).success).to.be.false;
+        loseAnswer = false;
+        onRequest = () => {};
+        // Another machine takes Z and adds Q
+        file = [...file, site("Q", 2)];
+
+        const z = fake.idAt(TB, "Z");
+        await fake.api.remove(z);
+        await queueBookmarkEvent("removed")(z, {
+          parentId: "toolbar_____",
+          index: 1,
+          node: { id: z, title: "Z", url: "https://Z.ex/", type: "bookmark" },
+        });
+        await syncAllBookmarks(config, false);
+
+        expect(fake.titles(TB)).to.deep.equal(["K", "Q"]);
+        expect(file.filter((b) => b.url && !b.deleted).map((b) => b.title)).to.deep.equal(["K", "Q"]);
+        expect(file.some((b) => b.deleted && b.title === "Z")).to.be.true;
+      } finally {
+        clock.restore();
+      }
+    });
+
+    it("a write that was never sent is not taken for one whose answer got lost", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: ["K", "Y"].map((t) => ({ title: t, url: `https://${t}.ex/` })),
+      }).install(browser.bookmarks);
+      await loadIdMap();
+      // Y is new here. The sync reads the file, but not once more before the write
+      const synced = (await getLocalBookmarksSnapshot()).filter((b) => b.title !== "Y");
+      store.lastSyncedState = synced;
+      store.baselineAgreedWith = webdavFile(config);
+      store.tombstones = [];
+      file = synced;
+      let reads = 0;
+      onRequest = () => {
+        if (++reads === 3) throw new TypeError("NetworkError when attempting to fetch resource.");
+      };
+      expect((await syncAllBookmarks(config, false)).success).to.be.false;
+      onRequest = () => {};
+      expect(puts, "nothing sent").to.be.empty;
+      expect(store.sentWrite, "nothing to confirm").to.equal(undefined);
+
+      // The user removes Y here and adds the same bookmark on another machine
+      const y = fake.idAt(TB, "Y");
+      await fake.api.remove(y);
+      await queueBookmarkEvent("removed")(y, {
+        parentId: "toolbar_____",
+        index: 1,
+        node: { id: y, title: "Y", url: "https://Y.ex/", type: "bookmark" },
+      });
+      file = [...file, site("Y", 1)];
+      await syncAllBookmarks(config, false);
+
+      expect(file.filter((b) => b.url && !b.deleted).map((b) => b.title), "the other machine keeps its Y").to.deep.equal(["K", "Y"]);
+    });
+
+    it("when the write is sent, what the sync changed here is recorded already, and so is what is sent", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: ["K", "W"].map((t) => ({ title: t, url: `https://${t}.ex/` })),
+      }).install(browser.bookmarks);
+      await loadIdMap();
+      const synced = await getLocalBookmarksSnapshot();
+      store.lastSyncedState = synced;
+      store.baselineAgreedWith = webdavFile(config);
+      store.tombstones = [];
+      // Another machine deleted W; the user here added N
+      file = [...synced.filter((b) => b.title !== "W"), { ...site("W", 1), deleted: true, deletedAt: 1 }];
+      await fake.api.create({ parentId: "toolbar_____", title: "N", url: "https://N.ex/" });
+      // Firefox may be closed while the write is on its way: what is stored then?
+      let stored;
+      duringPut = async () => (stored = JSON.parse(JSON.stringify(store)));
+
+      await syncAllBookmarks(config, false);
+      await handleSync(config);
+
+      const titles = (list) => list.filter((b) => b.url).map((b) => b.title);
+      expect(titles(stored.tombstones)).to.deep.equal(["W"]);
+      expect(titles(stored.lastSyncedState), "W is gone from the baseline: adding it again elsewhere is no deletion here").to.deep.equal(["K"]);
+      expect(titles(getActive(stored.sentWrite))).to.deep.equal(["K", "N"]);
+    });
+
+    it("a master push with nothing to write leaves no earlier write to confirm", async () => {
+      fakeBookmarks({
+        toolbar_____: [{ title: "K", url: "https://K.ex/" }],
+      }).install(browser.bookmarks);
+      await loadIdMap();
+      const synced = await getLocalBookmarksSnapshot();
+      store.lastSyncedState = synced;
+      store.baselineAgreedWith = webdavFile(config);
+      store.tombstones = [];
+      file = synced;
+      // An earlier write had X, deleted on both machines since
+      store.sentWrite = [...synced, site("X", 1)];
+
+      await handleForcePushLocal(config);
+
+      expect(puts, "the file is what this browser has").to.be.empty;
+      expect(store.sentWrite, "X added again elsewhere is not this browser's").to.equal(undefined);
+    });
+
+    it("a deletion from another machine keeps its tombstone when the write fails and the file is gone afterwards", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: ["K", "W"].map((t) => ({ title: t, url: `https://${t}.ex/` })),
+      }).install(browser.bookmarks);
+      await loadIdMap();
+      const synced = await getLocalBookmarksSnapshot();
+      store.lastSyncedState = synced;
+      store.baselineAgreedWith = webdavFile(config);
+      store.tombstones = [];
+      // Another machine deleted W; the user here added N
+      file = [...synced.filter((b) => b.title !== "W"), { ...site("W", 1), deleted: true, deletedAt: 1 }];
+      await fake.api.create({ parentId: "toolbar_____", title: "N", url: "https://N.ex/" });
+
+      await syncAllBookmarks(config, false);
+      failPut = true;
+      expect((await handleSync(config)).success).to.be.false;
+      failPut = false;
+      expect(fake.titles(TB), "W removed here").to.deep.equal(["K", "N"]);
+
+      // The file is gone; this browser writes it again
+      file = undefined;
+      await syncAllBookmarks(config, false);
+
+      expect(file.filter((b) => b.deleted).map((b) => b.title), "a machine that still has W does not bring it back").to.deep.equal(["W"]);
+    });
+
+    it("what a failed write wanted to push is pushed by the next sync: additions, deletions and the order", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: ["a", "b", "c"].map((t) => ({ title: t, url: `https://${t}.ex/` })),
+      }).install(browser.bookmarks);
+      await loadIdMap();
+      const synced = await getLocalBookmarksSnapshot();
+      store.lastSyncedState = synced;
+      store.baselineAgreedWith = webdavFile(config);
+      store.tombstones = [{ ...site("a", 0), deleted: true, deletedAt: 1 }];
+      file = synced;
+      // Since the last sync the user deleted a, moved c before b and added n
+      await fake.api.remove(fake.idAt(TB, "a"));
+      await fake.api.move(fake.idAt(TB, "c"), { index: 0 });
+      await fake.api.create({ parentId: "toolbar_____", title: "n", url: "https://n.ex/" });
+
+      failPut = true;
+      expect((await syncAllBookmarks(config, false)).success).to.be.false;
+      failPut = false;
+      expect((await syncAllBookmarks(config, false)).success).to.be.true;
+
+      expect(fake.titles(TB)).to.deep.equal(["c", "b", "n"]);
+      const active = file.filter((b) => b.url && !b.deleted).sort((p, q) => p.index - q.index);
+      expect(active.map((b) => b.title)).to.deep.equal(["c", "b", "n"]);
+      expect(file.some((b) => b.deleted && b.title === "a")).to.be.true;
+      expect(store.baselineAgreedWith).to.equal(webdavFile(config));
     });
 
     describe("messages from the pages", () => {
@@ -2476,6 +3042,33 @@ describe("Background Module", () => {
         expect(cleared).to.include({ success: true, clearedLocal: 1, clearedRemote: 1 });
         expect(await onMessage({ command: "getDebugLogs" }, {})).to.deep.equal([{ timestamp: "t" }]);
         expect(await onMessage({ command: "unknown" }, {})).to.equal(undefined);
+      });
+
+      it("settings saved in the options sync at once and start the timer again", async () => {
+        const onChanged = browser.storage.onChanged.addListener.lastCall.args[0];
+        fakeBookmarks({ toolbar_____: [{ title: "X", url: "https://X.ex/" }] }).install(browser.bookmarks);
+        browser.storage.sync.get.resolves({ webdavUrl: config.url, checkIntervalMinutes: "7" });
+        const clock = sinon.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        try {
+          const queued = async () => {
+            await new Promise((resolve) => setImmediate(resolve));
+            await runExclusive(() => {});
+          };
+
+          onChanged({ message: { newValue: "a status" } }, "local");
+          await queued();
+          expect(global.fetch.called, "not the settings").to.be.false;
+
+          onChanged({ webdavUrl: { oldValue: config.url, newValue: config.url } }, "sync");
+          await queued();
+          expect(puts, "synced: the file is written").to.have.lengthOf(1);
+
+          clock.tick(7 * 60 * 1000);
+          await queued();
+          expect(global.fetch.callCount, "the timer syncs after the interval set").to.be.above(3);
+        } finally {
+          clock.restore();
+        }
       });
 
       it("Cancel on a page restored after a restart closes that tab", async () => {

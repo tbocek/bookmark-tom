@@ -415,12 +415,26 @@ let eventsWhileLoading = null;
  * Read the id map from the bookmarks. Events that arrive meanwhile may or
  * may not be in what is read; each sets a final state (a title, a place,
  * gone), so applying them again to the new map is harmless.
+ *
+ * Firefox can answer the read with a change of the user's up to 2 ms before
+ * it sends the event of that change (measured in Firefox 162). With the new
+ * map in place, the event would find the bookmark already changed: no
+ * tombstone for its old name, and a sync about to write would not see that
+ * the user changed something. For changes made through the bookmarks API
+ * the event was there by the answer to one more call, so the old map stays
+ * until then. That narrows the gap, it does not close it: Firefox may take
+ * longer to report changes it applies in other ways (its own Sync).
  * @returns {Promise<Array>} the tree it was read from (getTree)
  */
 async function loadIdMap() {
   eventsWhileLoading = [];
   try {
     const tree = await browser.bookmarks.getTree();
+    try {
+      await browser.bookmarks.get(tree[0].id);
+    } catch (error) {
+      // Only the round trip to Firefox counts, not the answer
+    }
     const map = buildIdMap(tree);
     for (const [type, id, info] of eventsWhileLoading) {
       updateIdMap(map, type, id, info);
@@ -728,13 +742,18 @@ async function modifyLocalBookmarks(
     }
   }
 
-  // Insertions and moves by target index (ascending), so that most land at
-  // their place right away; arrangeFolders sets the final order. A move
-  // lands in its target folder exactly like an insertion.
+  // Insertions and moves: folders before what they hold, so that a sync that
+  // stops has recorded each folder it made. Then by target index (ascending),
+  // so that most land at their place right away; arrangeFolders sets the
+  // final order. A move lands in its target folder exactly like an insertion.
   const steps = [
     ...insertions.map((ins) => ({ target: ins })),
     ...moves.map((move) => ({ target: move.to, move })),
-  ].sort((a, b) => a.target.index - b.target.index);
+  ].sort(
+    (a, b) =>
+      (a.target.path || []).length - (b.target.path || []).length ||
+      a.target.index - b.target.index,
+  );
 
   for (const { target: insBookmark, move } of steps) {
     if (interrupted()) return failures;
@@ -785,36 +804,45 @@ async function modifyLocalBookmarks(
 }
 
 /**
- * Remove bookmark `id` if Firefox still has it in folder `parentId`. Right
- * after the user moved it, its event may not have arrived yet: the id map
- * and the folder read a moment ago still show the old place, and removing it
- * there would delete the bookmark the user just put somewhere else.
- * @returns {Promise<boolean>} false if it is somewhere else now, or gone
+ * Remove bookmark `id` if Firefox still has it in folder `parentId`, with the
+ * title and url it is removed for (`key`, see childKey). Right after the
+ * user moved, renamed or changed it, its event may not have arrived yet: the
+ * id map and the folder read a moment ago still show it as it was, and
+ * removing it would delete the bookmark the user just put somewhere else or
+ * just edited. Firefox cannot be told to remove it only if it is unchanged,
+ * so a change between this look and the removal still goes unseen.
+ * @returns {Promise<boolean>} false if it is something or somewhere else
+ *   now, or gone
  */
-async function removeIfStillIn(id, parentId) {
-  let node;
-  try {
-    [node] = await browser.bookmarks.get(id);
-  } catch (error) {
-    return false; // gone
-  }
-  if (!node || node.parentId !== parentId) return false;
+async function removeIfUnchanged(id, parentId, key) {
+  if (!(await isUnchanged(id, parentId, key))) return false;
   await ownBookmarks.remove(id);
   return true;
 }
 
+/** Does Firefox still have `id` in folder `parentId`, as `key` (childKey)? */
+async function isUnchanged(id, parentId, key) {
+  try {
+    const [node] = await browser.bookmarks.get(id);
+    return Boolean(node) && node.parentId === parentId && childKey(node) === key;
+  } catch (error) {
+    return false; // gone
+  }
+}
+
 /**
- * Remove the copies `ids` of a bookmark, each only if Firefox still has it in
- * the folder the id map has it in now (see removeIfStillIn). The folders are
- * read before anything is removed: read later, the id map could already show
- * a copy the user moved meanwhile at its new place.
- * @returns {Promise<boolean>} false if one is somewhere else now, or gone
+ * Remove the copies `ids` of a bookmark, each only if Firefox still has it as
+ * the id map has it now (see removeIfUnchanged). The map is read before
+ * anything is removed: read later, it could already show a copy the user
+ * moved or changed meanwhile as it is now.
+ * @returns {Promise<boolean>} false if one is something or somewhere else
+ *   now, or gone
  */
 async function removeCopies(ids) {
-  const places = ids.map((id) => [id, idMap[id].parentId]);
+  const copies = ids.map((id) => [id, idMap[id].parentId, childKey(idMap[id])]);
   let all = true;
-  for (const [id, parentId] of places) {
-    if (!(await removeIfStillIn(id, parentId))) all = false;
+  for (const [id, parentId, key] of copies) {
+    if (!(await removeIfUnchanged(id, parentId, key))) all = false;
   }
   return all;
 }
@@ -936,6 +964,7 @@ async function arrangeFolders(target, interrupted = () => false) {
   pairMoves,
   applyFailure,
   modifyLocalBookmarks,
-  removeIfStillIn,
+  removeIfUnchanged,
+  isUnchanged,
   arrangeFolders,
 });

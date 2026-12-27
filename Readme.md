@@ -48,11 +48,12 @@ To make this extension/addon work, enter your WebDAV settings in the options:
 
 ![setup](setup.png)
 
-* **WebDAV URL, Username, Password**: the full URL of the bookmark file, for example on Nextcloud. The folder has to exist; the first sync creates the file.
+* **WebDAV URL, Username, Password**: the full URL of the bookmark file (starting with https:// or http://), for example on Nextcloud. The folder has to exist; the first sync creates the file. The extension logs in with HTTP Basic authentication: if your account uses two-factor login, create an app password for it. Over http:// the password travels unencrypted.
 * **Check every (minutes)**: how often the timer syncs (default: 5).
 * **Ask before applying sync changes**: "Only for removals or more than 10 changes" (default) or "Always".
-* **Save** stores the settings. **Test connection** reads the file on WebDAV to check them and saves them if that works. If the file does not exist yet, it checks that its folder does.
+* **Save** stores the settings. **Test connection** reads the file on WebDAV to check them and saves them if that works. If the file does not exist yet, it checks that its folder does. Saving the settings starts a sync right away.
 * **Download config** / **Load config** save the settings to a file and read them back, to set up another machine. The file holds your password in clear text.
+* The settings are kept in Firefox's synced extension storage. If you use Firefox Sync with add-ons turned on, they travel to your other Firefox installations, the password included.
 * **Clear tombstones older than** removes old tombstones (see [Tombstones](#tombstones)) on WebDAV and in this browser. Deletions made in this browser that have not reached WebDAV yet keep theirs.
 * **Push this version to WebDAV**: see [This Version Is Master](#this-version-is-master).
 * **Show debug logs** prints the changes of the last 3 syncs that changed something to the browser console, and for the newest one also the states it merged (baseline, this browser, WebDAV, result).
@@ -63,7 +64,9 @@ Once the configuration works, check the sync popup for errors. After a successfu
 
 ![popup](popup.png)
 
-If something is wrong, the error message is shown in this popup, and the toolbar button shows a red "!". A change Firefox refused is listed there too.
+If something is wrong, the error message is shown in this popup, and the toolbar button shows a red "!". A change Firefox refused is listed there too. If the file on WebDAV is not a bookmark list (a damaged file, or a login page the server sends instead), the sync stops there and changes nothing: check the address, or repair or delete the file.
+
+When changes wait for your confirmation, the toolbar button shows a blue "?" and the popup says so; "Sync now" opens the confirmation page.
 
 Changes are applied automatically as long as no bookmark would be removed from this browser and no more than 10 bookmarks change at once. Moves, renamed titles and position changes count as kept. Otherwise the sync asks first (see [Synchronization Triggers](#synchronization-triggers)). To confirm every change, set "Ask before applying sync changes" to "Always" in the options. The confirmation page shows the changes coming from WebDAV under "This browser", and your changes going to WebDAV under "WebDAV". Nothing is applied until you click Proceed:
 
@@ -71,7 +74,7 @@ Changes are applied automatically as long as no bookmark would be removed from t
 
 ### This Version Is Master
 
-If a machine wants to push changes you do not want (for example duplicates from a machine that was offline for a long time), you can skip the merge and make one machine the master. Use "This version is master" on the confirmation page, or "Push this version to WebDAV" in the options. Click the button twice to confirm. This overwrites the WebDAV file with the bookmarks of this browser. Anything that only existed on WebDAV is written as a tombstone, so your other machines delete it on their next sync instead of pushing it back.
+If a machine wants to push changes you do not want (for example duplicates from a machine that was offline for a long time), you can skip the merge and make one machine the master. Use "This version is master" on the confirmation page, or "Push this version to WebDAV" in the options. Click the button, then click it again to confirm; a double click counts once. This overwrites the WebDAV file with the bookmarks of this browser. Anything that only existed on WebDAV is written as a tombstone, so your other machines delete it on their next sync instead of pushing it back.
 
 ## Synchronization Algorithm
 
@@ -297,6 +300,8 @@ Result:      both places, on both machines
 
 WebDAV's tombstones still delete what they name, and what you deleted on the machine before its first sync is deleted on WebDAV. Remove the copies you do not want afterwards; the removal syncs like any other.
 
+If the file disappears from the server (deleted, moved, or replaced by an empty one), the next machine that syncs writes it again: its bookmarks and the tombstones it has stored, so that what was deleted stays deleted on the other machines. A deletion made on another machine that this one had not received yet is not among them: such a bookmark comes back. A file at an address the machine has not synced with before gets no tombstones.
+
 ### Multi-Machine Sync Scenarios
 
 The 3-way algorithm handles 3+ machines correctly:
@@ -320,7 +325,9 @@ Machine A, B, C all start with same bookmarks
      then F stays with that content
 ```
 
-Two machines that sync at the same time do not overwrite each other. Before it writes, a sync reads the file again; if another machine wrote since the sync read it, it writes nothing and merges again against the new file. That leaves the moment between this check and the write. It is closed on servers that give the file a strong ETag and honor If-Match (Apache mod_dav, except for one second after a write; Nextcloud): there the write goes through only if the file is still the version read. On other servers (no ETag, a weak one, or If-Match ignored, as nginx does) a write of another machine in that moment is overwritten, and what it deleted can come back. A server that refuses such writes although the file did not change gets the write without the condition. A write the server stored but whose answer got lost (a timeout, a dropped connection) counts as written once a new read shows it on WebDAV.
+Two machines that sync at the same time do not overwrite each other. Before it writes, a sync reads the file again; if another machine wrote since the sync read it, it writes nothing and merges again against the new file. That leaves the moment between this check and the write. It is closed on servers that give the file a strong ETag and honor If-Match (Apache mod_dav, except for one second after a write; Nextcloud): there the write goes through only if the file is still the version read. On other servers (no ETag, a weak one, or If-Match ignored, as nginx does; a proxy that compresses the answers also makes the ETag weak) a write of another machine in that moment is overwritten, and what it deleted can come back. A server that refuses such writes although the file did not change gets the write without the condition.
+
+A sync that only changes this browser writes nothing to WebDAV. A write the server stored but whose answer got lost (a timeout, a dropped connection) counts as written once a new read shows it on WebDAV. If that read fails too, or another machine wrote in between, the machine remembers what it sent, and its next sync takes from it what WebDAV shows: what the write added and WebDAV has counts as synced, so a bookmark you remove in between stays removed, and what it removed and WebDAV no longer has counts as removed. The rest is pushed once more. WebDAV does not show everything (see Known Limits).
 
 ### Preventing Sync Loops
 
@@ -342,6 +349,10 @@ This prevents:
 
 A change the user makes while a sync applies its changes is still recorded, and the sync stops right there, so that nothing it would do next undoes the change (moving back a bookmark the user just moved). It writes nothing to WebDAV. What it changed here until then is recorded as synced, and the next sync does the rest from the new state. A change made while the sync writes to WebDAV comes too late to stop it: the next sync takes it as a change against what was written.
 
+The tombstones of a change are stored the moment it happens, also while a sync is still waiting for WebDAV. If Firefox is closed before that sync ends, the next start records them, so the deletion is not lost.
+
+Firefox can show a change in the bookmarks up to two milliseconds before it reports the event (measured in Firefox 162). Each time the sync rebuilds its view of the bookmarks, it makes one more call to Firefox before it uses what it read: for changes made through Firefox's bookmark interface, the event had arrived by the answer to that call. A rename made in that moment then still leaves a tombstone for the old name and still stops the sync. This narrows the gap; it does not close it (see Known Limits).
+
 ### Folders Without a Name and Separators
 
 A path cannot name a folder without a name, so such folders are not synced, nor is anything inside them. Moving a bookmark into one removes it from the sync (and from your other machines); moving it out adds it again.
@@ -350,18 +361,39 @@ When another machine deletes a folder, the sync first deletes what it knows insi
 
 Separators are not synced either: they all look alike, so the sync cannot tell one from another. Each machine keeps its own. Positions are counted without separators and folders without a name, so machines with different separators still agree on the order of the bookmarks, and a bookmark the sync places goes right before the one that follows it, leaving the separators where they are.
 
+### Known Limits
+
+Firefox gives an extension no way to remove a bookmark only if it has not changed. The extension looks at the bookmark and then removes it, and a change you make in between (about a millisecond) goes unseen. Firefox also reports a change up to two milliseconds after it shows in the bookmarks. In three places a change of yours in exactly that moment is lost:
+
+- **A bookmark the sync removes** because another machine deleted, renamed or moved it. Move it in that moment, and it is deleted in its new folder. Rename it or change its url in that moment, and the bookmark you just edited is deleted.
+- **Two identical bookmarks in one folder**, which the extension merges into one. Change one of the two or move one away in that moment, and a bookmark that is no longer a copy is removed. Of two folders with the same name, the contents of one move into the other first: rename it while they move, and it keeps its new name but not all of its contents.
+- **An empty folder the sync removes** because another machine deleted it. Rename it or put an empty folder into it in that moment, and it is gone. A folder that holds a bookmark is safe: Firefox refuses to remove it.
+
+Each needs a change to the very bookmark or folder the extension is about to remove, within a few milliseconds.
+
+Other limits, described where they belong:
+
+- A bookmark with a new title, url or folder is a removal and an addition to the sync (see Limitations at the top).
+- A bookmark you delete while the extension is disabled, or in the first moment after Firefox starts, comes back with the next sync: no tombstone was recorded, and a bookmark that is missing without one is restored, never deleted.
+- On a WebDAV server without a usable version of the file, two machines that write in the same moment can overwrite each other (see Multi-Machine Sync Scenarios).
+- A write to WebDAV that got no answer or an error, and a change to one of its bookmarks on another machine before this machine syncs again. This machine cannot tell whether the write arrived and goes by what WebDAV shows. A bookmark the write added, which another machine then deleted, renamed or moved, comes back. A bookmark the write removed, which another machine then added again, is removed again. A bookmark the write added, which you remove here while another machine adds the same one, is removed there too. What the write added and you then remove comes back in two cases: on a machine's first sync with the file, once another machine wrote in between, and when you clear the tombstones before the next sync.
+- Firefox closed while a sync applies its changes to the bookmarks: what it added until then is not recorded as synced. If another machine deletes one of those bookmarks before this one syncs again, it comes back.
+- A change of yours while a sync puts a folder into the merged order stops it halfway. That half-sorted order can then win over the other machine's. No bookmark is lost; sort the folder again.
+- Firefox Sync for bookmarks running next to this extension: Firefox may report the changes its own sync applies later than the extension waits for. A bookmark it removes at the very moment this extension syncs can then go without a tombstone and come back.
+
 ## Synchronization Triggers
 
 ### Automatic Sync
-- A timer syncs at a regular interval, set in the options (default: every 5 minutes).
+- A timer syncs at a regular interval, set in the options (default: every 5 minutes; from 1 minute to 35,791 minutes, about 25 days, which is the longest a timer can wait).
 
 ### Manual Sync
 - "Sync now" in the popup starts a sync right away.
 
 ### Event-Driven Sync
 - A bookmark change in this browser starts a sync one second later. Further changes within that second restart the wait.
+- Saving the settings in the options starts a sync, and so does the start of Firefox.
 
-Only "Sync now" opens the confirmation page right away. When a sync started by the timer or by a bookmark change needs confirmation, a notification asks first, so that bookmarking a page does not pull you to another tab; none comes while the confirmation page is open. Proceed applies exactly the changes the page shows: if a newer sync replaced them meanwhile, the page reloads with the new ones. A sync that finds nothing left to do closes a page that still shows older changes.
+Only "Sync now" opens the confirmation page right away. When any other sync needs confirmation, a notification asks first, so that bookmarking a page does not pull you to another tab; none comes while the confirmation page is open. It is shown once: later syncs leave it alone until you click or close it, and a click then shows the changes of the latest sync. If you missed it, the "?" on the toolbar button reminds you, and "Sync now" shows the changes. Proceed applies exactly the changes the page shows: if a newer sync replaced them meanwhile, the page reloads with the new ones. A sync that finds nothing left to do closes a page that still shows older changes.
 
 ## Browser Compatibility
 The extension works with Firefox 140 or newer on the desktop. It does not work with Fennec / Firefox for Android or Wolvic, because they do not support the [bookmark API](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/bookmarks).

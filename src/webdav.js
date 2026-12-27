@@ -8,43 +8,52 @@
 const WEBDAV_TIMEOUT_MS = 30000;
 
 /**
- * The Basic auth value for username:password. Text that fits Latin-1 is
- * encoded as before; anything else (€, emoji, Cyrillic), which btoa rejects,
- * is sent as UTF-8, as current browsers and Nextcloud do.
+ * The Basic auth value for username:password, as UTF-8: what browsers send
+ * and servers expect (btoa alone takes Latin-1 and rejects anything else).
  */
 function basicAuthorization(username, password) {
-  const credentials = `${username}:${password}`;
-  if (/^[\u0000-\u00ff]*$/.test(credentials)) {
-    return "Basic " + btoa(credentials);
-  }
-  const bytes = new TextEncoder().encode(credentials);
+  const bytes = new TextEncoder().encode(`${username}:${password}`);
   return "Basic " + btoa(String.fromCharCode(...bytes));
 }
 
 /**
  * A request to the WebDAV server of `config` ({ url, username, password }):
- * without cookies, and given up after WEBDAV_TIMEOUT_MS with an error that
- * says so. `read` gets the response, within the same time limit.
+ * without cookies, never answered from the browser's cache, and given up
+ * after WEBDAV_TIMEOUT_MS with an error that says so. `read` gets the
+ * response, within the same time limit.
  */
 async function webdavRequest(config, url, options, read = (response) => response) {
   const headers = new Headers(options.headers);
   headers.set("Authorization", basicAuthorization(config.username, config.password));
+  const signal = AbortSignal.timeout(WEBDAV_TIMEOUT_MS);
   try {
     const response = await fetch(url, {
       ...options,
       headers,
       credentials: "omit",
-      signal: AbortSignal.timeout(WEBDAV_TIMEOUT_MS),
+      cache: "no-store",
+      signal,
     });
     return await read(response);
   } catch (error) {
-    if (error && error.name === "TimeoutError") {
+    if (signal.aborted) {
       throw new Error(
         `WebDAV server did not answer within ${WEBDAV_TIMEOUT_MS / 1000} seconds`,
       );
     }
     throw error;
   }
+}
+
+/** The error for an answer that is not what was asked for. */
+function httpError(status) {
+  const hint =
+    status === 401 || status === 403
+      ? " - check username and password"
+      : status === 404 || status === 409
+        ? " - does the folder for the file exist on the server?"
+        : "";
+  return new Error(`HTTP error! status: ${status}${hint}`);
 }
 
 /**
@@ -54,11 +63,6 @@ async function webdavRequest(config, url, options, read = (response) => response
  */
 function webdavFile(config) {
   return JSON.stringify([config.url, config.username]);
-}
-
-function addCacheBuster(url) {
-  const cacheBuster = `cb=${Date.now()}`;
-  return url.includes("?") ? `${url}&${cacheBuster}` : `${url}?${cacheBuster}`;
 }
 
 /**
@@ -78,13 +82,13 @@ async function readWebDAV(config) {
   }
   const { text, unchanged } = await webdavRequest(
     config,
-    addCacheBuster(config.url),
+    config.url,
     {},
     async (response) => {
       if (response.status === 404) {
         return { text: "", unchanged: { "If-None-Match": "*" } };
       }
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      if (!response.ok) throw httpError(response.status);
       const etag = response.headers?.get("ETag");
       return {
         text: await response.text(),
@@ -97,14 +101,16 @@ async function readWebDAV(config) {
     return { data: null, unchanged };
   }
 
+  // Not overwritten: it may be another file (a wrong address, a login page)
+  const whatToDo = "check the address, or repair or delete the file on the server";
   let data;
   try {
     data = JSON.parse(text);
   } catch (error) {
-    throw new Error(`Remote file is not valid JSON: ${error.message}`);
+    throw new Error(`Remote file is not valid JSON (${error.message}): ${whatToDo}`);
   }
-  if (!Array.isArray(data)) {
-    throw new Error("Remote file is not a bookmark list (expected a JSON array)");
+  if (!Array.isArray(data) || data.some((entry) => !entry || typeof entry !== "object")) {
+    throw new Error(`Remote file is not a bookmark list: ${whatToDo}`);
   }
   return { data, unchanged };
 }
@@ -138,7 +144,7 @@ async function updateWebDAV(config, bookmarks, conditions = {}) {
   if (response.status === 412 && Object.keys(conditions).length > 0) return false;
   if (!response.ok) {
     if (await holdsAlready(config, bookmarks)) return true;
-    throw new Error(`HTTP error! status: ${response.status}`);
+    throw httpError(response.status);
   }
   return true;
 }
@@ -163,7 +169,7 @@ async function webdavFolderExists(config) {
     method: "PROPFIND",
     headers: { Depth: "0" },
   });
-  if (response.status === 207 || response.ok) return true;
+  if (response.ok) return true;
   if (response.status === 404) return false;
   return null;
 }
@@ -207,19 +213,28 @@ function sameContent(a, b) {
  *
  * @param {Array|null} expected - The remote state as returned by fetchWebDAV
  *   when the caller read it (null if the file was missing or empty)
+ * @param {Function} [beforeWrite] - Called once a write is about to be sent
  * @throws {Error} with `remoteChanged: true` if the file changed; nothing is written
  */
-async function updateWebDAVIfUnchanged(config, bookmarks, expected) {
+async function updateWebDAVIfUnchanged(config, bookmarks, expected, beforeWrite = async () => {}) {
   const { data, unchanged } = await readWebDAV(config);
   if (!sameContent(data, expected)) {
     throw createRemoteChangedError();
   }
+  // Nothing to write (a sync that only changed this browser). A write would
+  // give the file a new version for the same content, which the other
+  // machines could not tell from a server that handles versions badly.
+  if (sameContent(data, bookmarks)) return;
+  await beforeWrite();
   if (await updateWebDAV(config, bookmarks, unchanged)) return;
   if (!(await isRemoteUnchanged(config, expected))) {
     throw createRemoteChangedError();
   }
   await updateWebDAV(config, bookmarks);
 }
+
+// A timer's delay is a 32-bit number of milliseconds, about 25 days
+const MAX_CHECK_INTERVAL_MINUTES = Math.floor((2 ** 31 - 1) / 60000);
 
 async function loadConfig() {
   const result = await browser.storage.sync.get([
@@ -231,12 +246,16 @@ async function loadConfig() {
   ]);
 
   return {
-    url: result.webdavUrl || "",
-    username: result.webdavUsername || "",
+    // Without the spaces a pasted address or name can end with
+    url: (result.webdavUrl || "").trim(),
+    username: (result.webdavUsername || "").trim(),
     password: result.webdavPassword || "",
-    // Minutes; none (or 0) means 5, and never less than one: a negative
-    // interval would sync non-stop
-    checkInterval: Math.max(1, parseInt(result.checkIntervalMinutes, 10) || 5),
+    // Minutes; none (or 0) means 5. Never less than one, and never more than
+    // a timer can take: outside of that it would sync non-stop
+    checkInterval: Math.min(
+      MAX_CHECK_INTERVAL_MINUTES,
+      Math.max(1, parseInt(result.checkIntervalMinutes, 10) || 5),
+    ),
     // "always": confirm every sync that adds or removes something.
     // "removals" (default): confirm only removals from this browser and large changes.
     confirmMode: result.confirmMode === "always" ? "always" : "removals",
@@ -251,7 +270,6 @@ async function loadConfig() {
 ({
   WEBDAV_TIMEOUT_MS,
   basicAuthorization,
-  addCacheBuster,
   webdavFile,
   readWebDAV,
   fetchWebDAV,
@@ -259,6 +277,7 @@ async function loadConfig() {
   updateWebDAV,
   createRemoteChangedError,
   isRemoteUnchanged,
+  sameContent,
   updateWebDAVIfUnchanged,
   loadConfig,
 });
