@@ -329,6 +329,8 @@ Two machines that sync at the same time do not overwrite each other. Before it w
 
 A sync that only changes this browser writes nothing to WebDAV. A write the server stored but whose answer got lost (a timeout, a dropped connection) counts as written once a new read shows it on WebDAV. If that read fails too, or another machine wrote in between, the machine remembers what it sent, and its next sync takes from it what WebDAV shows: what the write added and WebDAV has counts as synced, so a bookmark you remove in between stays removed, and what it removed and WebDAV no longer has counts as removed. The rest is pushed once more. WebDAV does not show everything (see Known Limits).
 
+A write that is cut off can leave half a file on the server, which no machine can read ("Remote file is not valid JSON"). The machine that sent it recognizes its beginning and sends the whole file again at its next sync or master push. Any other broken file is left alone, also one cut off while tombstones were cleared or after the server had confirmed the write: repair it, or delete it on the server and sync. If two machines had a write without an answer and the file was cut off near its beginning, the wrong one may send its file, and a bookmark deleted on the other can come back.
+
 ### Preventing Sync Loops
 
 Firefox reports every bookmark change as an event, also the changes the sync makes itself. The sync registers each change before it makes it (`ownBookmarks` in `bookmarks.js`), and the bookmark listeners take that event out again:

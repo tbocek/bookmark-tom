@@ -534,7 +534,7 @@ async function syncAllBookmarksOnce(config, inBackground) {
   // Fetch remote state
   let remoteData;
   try {
-    remoteData = await fetchWebDAV(config);
+    remoteData = await readRemote(config);
   } catch (error) {
     throw new Error(`Could not read WebDAV: ${error.message}`);
   }
@@ -560,7 +560,7 @@ async function syncAllBookmarksOnce(config, inBackground) {
     // What is stored here from now on belongs to this file
     await saveLocalTombstones(tombstones);
     // Save initial state
-    await saveLastSyncedState(localBookmarks, webdavFile(config));
+    await saveWritten(config, localBookmarks);
     await setSyncStatus(`Initial sync: ${formatSyncTime()}`);
     return;
   }
@@ -740,13 +740,41 @@ async function syncAllBookmarksOnce(config, inBackground) {
 /**
  * Write the bookmarks here, with their tombstones, to WebDAV, unless another
  * machine wrote since `expected` was read (throws). What is sent is kept
- * until the file is read again: the server may store it without its answer
- * arriving (confirmWrite).
+ * until the write is answered (saveWritten): the server may store it, or a
+ * part of it, without its answer arriving (confirmWrite, readRemote).
  */
 function writeLocalState(config, data, expected) {
   return updateWebDAVIfUnchanged(config, data, expected, () =>
     browser.storage.local.set({ sentWrite: data }),
   );
+}
+
+/**
+ * WebDAV has the bookmarks here: they are the baseline, and no write is left
+ * to confirm, also none from before if there was nothing to write now.
+ */
+async function saveWritten(config, bookmarks) {
+  await saveLastSyncedState(bookmarks, webdavFile(config));
+  await browser.storage.local.remove("sentWrite");
+}
+
+/**
+ * Read the file (fetchWebDAV). If it holds only the beginning of the write
+ * sent last, that write was cut off and got no answer: it is sent again, as
+ * nothing can be read or pushed until the file is whole.
+ * @param {boolean} [conditional] - false: a server that refused the write
+ *   although the file is still cut off handles versions badly
+ */
+async function readRemote(config, conditional = true) {
+  try {
+    return await fetchWebDAV(config);
+  } catch (error) {
+    const { sentWrite } = await browser.storage.local.get(["sentWrite"]);
+    if (!sentWrite || !error.text || !isCutOff(error.text, sentWrite)) throw error;
+    const conditions = conditional ? error.unchanged : {};
+    const written = await updateWebDAV(config, sentWrite, conditions);
+    return written ? fetchWebDAV(config) : readRemote(config, false);
+  }
 }
 
 /**
@@ -756,8 +784,7 @@ function writeLocalState(config, data, expected) {
  * was answered. Otherwise it did not arrive, or another machine wrote since:
  * the baseline takes from it what WebDAV shows of it, which is what the write
  * added and WebDAV has, and the removal of what it removed and WebDAV has no
- * more. The rest counts as not written, and is pushed once more. After a
- * write that was answered, this changes nothing.
+ * more. The rest counts as not written, and is pushed once more.
  * @param {Object} config
  * @param {Array|null} remote - The file as read (normalizeStoredState)
  * @param {Object} rootNames - see rootNameMap
@@ -1007,7 +1034,7 @@ async function applySync(
   // write is not in it (one made before the bookmarks were read stopped the
   // sync above), so the next sync takes it as a change against what was
   // written, also for what this sync pushed.
-  await saveLastSyncedState(finalBookmarks, webdavFile(config));
+  await saveWritten(config, finalBookmarks);
 }
 
 /** Does `changes` (localChanges or remoteChanges) hold anything? */
@@ -1041,7 +1068,7 @@ async function handleForcePushLocal(config) {
   // Fetch fresh rather than reuse the state the confirmation page was built
   // from: another machine may have written since. A failed fetch throws and
   // aborts before anything is written.
-  const remoteData = await fetchWebDAV(config);
+  const remoteData = await readRemote(config);
 
   const newRemoteData = buildMasterRemoteState(
     localBookmarks,
@@ -1054,10 +1081,7 @@ async function handleForcePushLocal(config) {
 
   const tombstones = getTombstones(newRemoteData);
   await saveLocalTombstones(tombstones);
-  await saveLastSyncedState(localBookmarks, webdavFile(config));
-  // Both sides have the bookmarks here now, whatever became of an earlier
-  // write: nothing is left to confirm (a push with nothing to write sent none)
-  await browser.storage.local.remove("sentWrite");
+  await saveWritten(config, localBookmarks);
 
   await setSyncStatus(`Pushed local as master: ${formatSyncTime()}`);
   await finishSync();
@@ -1173,7 +1197,7 @@ async function handleClearTombstones(config, maxAgeDays) {
 
   // 1. Clear from remote (written only if something was cleared)
   let clearedRemote = 0;
-  const remoteData = await fetchWebDAV(config);
+  const remoteData = await readRemote(config);
   if (remoteData !== null) {
     const remoteTombstones = getTombstones(remoteData);
     const remainingRemote = remoteTombstones.filter((t) => !shouldClear(t));

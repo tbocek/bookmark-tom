@@ -47,6 +47,7 @@ global.updateWebDAV = webdavMod.updateWebDAV;
 global.createRemoteChangedError = webdavMod.createRemoteChangedError;
 global.isRemoteUnchanged = webdavMod.isRemoteUnchanged;
 global.sameContent = webdavMod.sameContent;
+global.isCutOff = webdavMod.isCutOff;
 global.updateWebDAVIfUnchanged = webdavMod.updateWebDAVIfUnchanged;
 global.loadConfig = webdavMod.loadConfig;
 
@@ -2915,6 +2916,86 @@ describe("Background Module", () => {
       expect(titles(stored.tombstones)).to.deep.equal(["W"]);
       expect(titles(stored.lastSyncedState), "W is gone from the baseline: adding it again elsewhere is no deletion here").to.deep.equal(["K"]);
       expect(titles(getActive(stored.sentWrite))).to.deep.equal(["K", "N"]);
+    });
+
+    describe("when a write was cut off and left half a file", () => {
+      const titles = (list) => list.filter((b) => b.url).map((b) => b.title);
+      let text;
+      let refuse;
+      let fake;
+
+      // K synced, O only on WebDAV; the master push stops halfway
+      beforeEach(async () => {
+        fake = fakeBookmarks({
+          toolbar_____: ["K", "\u00fc"].map((t) => ({ title: t, url: `https://${t}.ex/` })),
+        }).install(browser.bookmarks);
+        await loadIdMap();
+        const synced = await getLocalBookmarksSnapshot();
+        Object.assign(store, {
+          lastSyncedState: synced,
+          baselineAgreedWith: webdavFile(config),
+          tombstones: [],
+        });
+        text = JSON.stringify([...synced, site("O", 2)]);
+        refuse = () => false;
+        let cut = true;
+        global.fetch.callsFake(async (url, options) => {
+          if (options?.method !== "PUT") {
+            return { ok: true, status: 200, headers: new Headers({ ETag: '"1"' }), text: async () => text };
+          }
+          if (refuse(options)) return { ok: false, status: 412 };
+          text = options.body;
+          puts.push(JSON.parse(text));
+          if (!cut) return { ok: true, status: 204 };
+          cut = false;
+          text = text.slice(0, text.length / 2) + "\uFFFD";
+          throw new TypeError("NetworkError when attempting to fetch resource.");
+        });
+        let failed;
+        await handleForcePushLocal(config).catch((error) => (failed = error));
+        expect(failed, "the push fails").to.be.an("error");
+        expect(() => JSON.parse(text)).to.throw();
+      });
+
+      const expectMaster = () => {
+        const written = JSON.parse(text);
+        expect(titles(getActive(written))).to.deep.equal(["K", "\u00fc"]);
+        expect(titles(getTombstones(written)), "O stays rejected").to.deep.equal(["O"]);
+        expect(fake.titles(TB)).to.deep.equal(["K", "\u00fc"]);
+        expect(store.sentWrite).to.equal(undefined);
+      };
+
+      it("the next sync sends it again", async () => {
+        await syncAllBookmarks(config, false);
+        expectMaster();
+      });
+
+      it("so does the next master push", async () => {
+        await handleForcePushLocal(config);
+        expectMaster();
+      });
+
+      it("also to a server that refuses every write with a version", async () => {
+        refuse = (options) => new Headers(options.headers).has("If-Match");
+        await syncAllBookmarks(config, false);
+        expectMaster();
+      });
+
+      it("another broken file is left alone", async () => {
+        text = "<html>login</html>";
+        puts.length = 0;
+        await syncAllBookmarks(config, false);
+        expect(puts).to.be.empty;
+        expect(store.sentWrite).to.be.an("array");
+      });
+    });
+
+    it("an answered write is not kept: another machine's upload in progress is not taken for it", async () => {
+      fakeBookmarks({ toolbar_____: [{ title: "K", url: "https://K.ex/" }] }).install(browser.bookmarks);
+      await loadIdMap();
+      await syncAllBookmarks(config, false);
+      expect(puts).to.have.lengthOf(1);
+      expect(store.sentWrite).to.equal(undefined);
     });
 
     it("a master push with nothing to write leaves no earlier write to confirm", async () => {

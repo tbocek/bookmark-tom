@@ -107,7 +107,11 @@ async function readWebDAV(config) {
   try {
     data = JSON.parse(text);
   } catch (error) {
-    throw new Error(`Remote file is not valid JSON (${error.message}): ${whatToDo}`);
+    // With what was read: a write that was cut off can be sent again
+    throw Object.assign(
+      new Error(`Remote file is not valid JSON (${error.message}): ${whatToDo}`),
+      { text, unchanged },
+    );
   }
   if (!Array.isArray(data) || data.some((entry) => !entry || typeof entry !== "object")) {
     throw new Error(`Remote file is not a bookmark list: ${whatToDo}`);
@@ -118,6 +122,19 @@ async function readWebDAV(config) {
 /** Read the file: its bookmarks and tombstones, null if missing or empty. */
 async function fetchWebDAV(config) {
   return (await readWebDAV(config)).data;
+}
+
+/** The file's text for these bookmarks and tombstones. */
+function fileText(bookmarks) {
+  return JSON.stringify(bookmarks, null, 2);
+}
+
+/**
+ * Is `text` the beginning of the file for `bookmarks`: did its write stop
+ * halfway? The cut may have split a character, which reads as U+FFFD.
+ */
+function isCutOff(text, bookmarks) {
+  return fileText(bookmarks).startsWith(text.replace(/\uFFFD+$/, ""));
 }
 
 /**
@@ -135,7 +152,7 @@ async function updateWebDAV(config, bookmarks, conditions = {}) {
     response = await webdavRequest(config, config.url, {
       method: "PUT",
       headers: { ...conditions, "Content-Type": "application/json" },
-      body: JSON.stringify(bookmarks, null, 2),
+      body: fileText(bookmarks),
     });
   } catch (error) {
     if (await holdsAlready(config, bookmarks)) return true;
@@ -274,6 +291,7 @@ async function loadConfig() {
   readWebDAV,
   fetchWebDAV,
   webdavFolderExists,
+  isCutOff,
   updateWebDAV,
   createRemoteChangedError,
   isRemoteUnchanged,
