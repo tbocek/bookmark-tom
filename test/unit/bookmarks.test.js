@@ -10,6 +10,10 @@ global.ROOT_FOLDER_NAMES = syncMod.ROOT_FOLDER_NAMES;
 global.syncTitle = syncMod.syncTitle;
 global.rootFolderId = syncMod.rootFolderId;
 global.rootFolderIndex = syncMod.rootFolderIndex;
+global.bookmarkKey = syncMod.bookmarkKey;
+global.byKey = syncMod.byKey;
+global.folderKey = syncMod.folderKey;
+global.isFolder = syncMod.isFolder;
 global.movedKeys = syncMod.movedKeys;
 global.placeFreeKey = syncMod.placeFreeKey;
 
@@ -680,6 +684,209 @@ describe("Bookmarks Module", () => {
       expect(bookmarkIdsAt("https://x.ex/", "y", [TB]), "in the id map").to.deep.equal([ids[0]]);
       expect(takeOwnEvent("changed", ids[0], { title: "mine" }), "the user's").to.be.false;
       expect(takeOwnEvent("changed", ids[0], { title: "y" })).to.be.true;
+    });
+
+    describe("a folder renamed or moved on another machine", () => {
+      const bm = (title) => ({ title, url: `https://${title}.ex/` });
+      let fake;
+      let ids;
+      let done;
+      // F holds x, a separator, the folder S with y, a folder without a name with u, and z
+      beforeEach(() => {
+        fake = fakeBookmarks({
+          toolbar_____: [
+            bm("a"),
+            {
+              title: "F",
+              children: [
+                bm("x"),
+                separator(),
+                { title: "S", children: [bm("y"), separator()] },
+                { title: "", children: [bm("u")] },
+                bm("z"),
+              ],
+            },
+            { title: "Other", children: [bm("o")] },
+          ],
+        }).install(browser.bookmarks);
+        ids = { F: fake.idAt(TB, "F"), S: fake.idAt(TB, "F", "S"), y: fake.idAt(TB, "F", "S", "y") };
+        done = { deletions: [], insertions: [] };
+        for (const op of ["create", "remove", "move", "update"]) browser.bookmarks[op].resetHistory();
+      });
+      /** What was here, or what is wanted: F as `path` with what it holds. */
+      const contents = (path, index, { without = [], s = "S" } = {}) =>
+        [
+          folder(path.at(-1), index, path.slice(0, -1)),
+          site("x", 0, path),
+          folder(s, 1, path),
+          site("y", 0, [...path, s]),
+          site("z", 2, path),
+        ].filter((entry) => !without.includes(entry.title));
+      const others = [site("a", 0), folder("Other", 2), site("o", 0, [TB, "Other"])];
+      const applyDone = async (deletions, insertions, merged) => [
+        ...(await modifyLocalBookmarks(deletions, insertions, { done })),
+        ...(await arrangeFolders(merged)),
+      ];
+      const calls = () =>
+        ["create", "remove", "move", "update"].map((op) => browser.bookmarks[op].callCount);
+
+      it("renamed: one change, with its separators and what is not synced", async () => {
+        const before = contents([TB, "F"], 1);
+        const after = contents([TB, "G"], 1);
+
+        expect(await applyDone(before, after, [...others, ...after])).to.be.empty;
+
+        expect(fake.titles(TB)).to.deep.equal(["a", "G", "Other"]);
+        expect(fake.titles(TB, "G")).to.deep.equal(["x", "—", "S", "", "z"]);
+        expect(fake.idAt(TB, "G")).to.equal(ids.F);
+        expect(calls(), "create, remove, move, update").to.deep.equal([0, 0, 0, 1]);
+        expect(done.deletions).to.have.deep.members(before);
+        expect(done.insertions).to.have.deep.members(after);
+      });
+
+      it("moved into a new folder and renamed, with a folder in it renamed too", async () => {
+        const N = [TB, "N"];
+        const before = contents([TB, "F"], 1);
+        const after = contents([...N, "G"], 0, { s: "T" });
+        const wanted = [folder("N", 1), ...after];
+
+        expect(await applyDone(before, wanted, [...others, ...wanted])).to.be.empty;
+
+        // F itself differs (S in it has another name), so what is in it moves
+        // on its own; S moves as a whole
+        expect(fake.titles(...N, "G")).to.deep.equal(["x", "T", "z"]);
+        expect(fake.titles(...N, "G", "T")).to.deep.equal(["y", "—"]);
+        expect(fake.idAt(...N, "G", "T")).to.equal(ids.S);
+        expect(fake.titles(TB, "F"), "kept: it holds what is not synced").to.deep.equal(["—", ""]);
+      });
+
+      it("moved to another folder with everything in it", async () => {
+        const after = contents([TB, "Other", "F"], 1);
+
+        expect(await applyDone(contents([TB, "F"], 1), after, [...others, ...after])).to.be.empty;
+
+        expect(fake.titles(TB, "Other")).to.deep.equal(["o", "F"]);
+        expect(fake.idAt(TB, "Other", "F")).to.equal(ids.F);
+        expect(fake.idAt(TB, "Other", "F", "S", "y")).to.equal(ids.y);
+        expect(calls(), "create, remove, move, update").to.deep.equal([0, 0, 1, 0]);
+      });
+
+      it("renamed after one was deleted in it, one moved out and one added", async () => {
+        const G = [TB, "G"];
+        const after = [
+          ...contents(G, 1, { without: ["x", "z"] }),
+          site("z", 1, [TB, "Other"]),
+          site("new", 5, G),
+        ];
+
+        expect(await applyDone(contents([TB, "F"], 1), after, [...others, ...after])).to.be.empty;
+
+        expect(fake.titles(...G)).to.deep.equal(["—", "S", "", "new"]);
+        expect(fake.titles(TB, "Other")).to.deep.equal(["o", "z"]);
+        expect(fake.idAt(...G)).to.equal(ids.F);
+        expect(done.deletions).to.have.deep.members(contents([TB, "F"], 1));
+        expect(done.insertions).to.have.deep.members(after);
+      });
+
+      it("does not take a folder for another that lacks something in it", async () => {
+        // z went into a new folder, the rest into another one
+        const after = [...contents([TB, "G"], 1, { without: ["z"] }), folder("H", 3), site("z", 0, [TB, "H"])];
+
+        await applyDone(contents([TB, "F"], 1), after, [...others, ...after]);
+
+        expect(fake.titles(TB, "G")).to.deep.equal(["x", "S"]);
+        expect(fake.titles(TB, "H")).to.deep.equal(["z"]);
+        expect(fake.idAt(TB, "G")).to.not.equal(ids.F);
+      });
+
+      it("with a folder in it, whatever the order the changes come in", async () => {
+        const after = contents([TB, "G"], 1);
+
+        await applyDone(contents([TB, "F"], 1).reverse(), after.reverse(), [...others, ...after]);
+
+        expect(fake.titles(TB)).to.deep.equal(["a", "G", "Other"]);
+        expect(fake.idAt(TB, "G")).to.equal(ids.F);
+      });
+
+      it("two folders merged into a new one: one becomes it, the other's contents follow", async () => {
+        const after = [...contents([TB, "G"], 1), site("o", 3, [TB, "G"])];
+        const before = [...contents([TB, "F"], 1), folder("Other", 2), site("o", 0, [TB, "Other"])];
+
+        expect(await applyDone(before, after, [site("a", 0), ...after])).to.be.empty;
+
+        expect(fake.titles(TB)).to.deep.equal(["a", "G"]);
+        expect(fake.titles(TB, "G")).to.deep.equal(["x", "—", "S", "", "z", "o"]);
+        expect(done.deletions).to.have.deep.members(before);
+      });
+
+      it("of two folders with the same name neither keeps a bookmark both have", async () => {
+        const second = fake.add("toolbar_____", { title: "F", children: [bm("x")] });
+        const after = contents([TB, "G"], 1);
+
+        await applyDone(contents([TB, "F"], 1), after, [...others, ...after]);
+
+        expect(fake.titles(TB, "G")).to.include.members(["x", "S", "z"]);
+        expect(await browser.bookmarks.getChildren(second), "x is not left behind").to.be.empty;
+      });
+
+      it("does not take an empty folder for a new one: nothing tells they are the same", async () => {
+        const id = fake.add("toolbar_____", { title: "Empty", children: [separator()] });
+
+        await applyDone([folder("Empty", 3)], [folder("New", 3)], [...others, folder("New", 3)]);
+
+        expect(fake.idAt(TB, "New")).to.not.equal(id);
+        expect(fake.idAt(TB, "Empty")).to.equal(null);
+      });
+
+      it("moves what is in it when Firefox refuses to change the folder", async () => {
+        fake.refuse("update", () => true);
+        const after = contents([TB, "G"], 1);
+
+        expect(await applyDone(contents([TB, "F"], 1), after, [...others, ...after])).to.be.empty;
+
+        expect(fake.titles(TB, "G")).to.deep.equal(["x", "S", "z"]);
+        expect(fake.titles(TB, "G", "S")).to.deep.equal(["y", "—"]);
+      });
+
+      it("is not left half changed when Firefox refuses to move it", async () => {
+        fake.refuse("move", (id) => id === ids.F);
+        const after = contents([TB, "Other", "G"], 1);
+
+        expect(await applyDone(contents([TB, "F"], 1), after, [...others, ...after])).to.be.empty;
+
+        expect(fake.titles(TB), "no G next to Other").to.not.include("G");
+        expect(fake.titles(TB, "Other", "G")).to.include.members(["x", "S", "z"]);
+      });
+
+      it("a bookmark Firefox refuses to move out of it is tried and reported once", async () => {
+        fake.refuse("move", (id) => id === fake.idAt(TB, "F", "z"));
+        const after = [...contents([TB, "G"], 1, { without: ["z"] }), site("z", 1, [TB, "Other"])];
+
+        const failures = await modifyLocalBookmarks(contents([TB, "F"], 1), after, { done });
+
+        expect(failures.map((failure) => failure.title)).to.deep.equal(["z"]);
+        expect(fake.titles(TB, "F")).to.include("z");
+      });
+
+      it("the new folders it went into count as made when the sync stops there", async () => {
+        const after = [folder("N", 1), folder("M", 0, [TB, "N"]), ...contents([TB, "N", "M", "G"], 0)];
+        const stopped = () => fake.idAt(TB, "N") && fake.idAt(TB, "N", "M", "G") !== null;
+
+        await modifyLocalBookmarks(contents([TB, "F"], 1), after, { done, interrupted: () => Boolean(stopped()) });
+
+        expect(fake.titles(TB), "at its place").to.deep.equal(["a", "N", "Other"]);
+        expect(fake.idAt(TB, "N", "M", "G")).to.equal(ids.F);
+        expect(done.insertions).to.have.deep.members(after);
+      });
+
+      it("stops before the folder once the user changed something", async () => {
+        const after = contents([TB, "G"], 1);
+
+        await modifyLocalBookmarks(contents([TB, "F"], 1), after, { done, interrupted: () => true });
+
+        expect(calls()).to.deep.equal([0, 0, 0, 0]);
+        expect(done).to.deep.equal({ deletions: [], insertions: [] });
+      });
     });
 
     it("a rename Firefox refuses is reported and not taken as made", async () => {

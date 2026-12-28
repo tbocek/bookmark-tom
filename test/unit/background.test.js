@@ -11,6 +11,7 @@ global.arraysEqual = syncMod.arraysEqual;
 global.calcSyncChanges = syncMod.calcSyncChanges;
 global.createTombstone = syncMod.createTombstone;
 global.bookmarkKey = syncMod.bookmarkKey;
+global.byKey = syncMod.byKey;
 global.movedKeys = syncMod.movedKeys;
 global.placeFreeKey = syncMod.placeFreeKey;
 global.folderKey = syncMod.folderKey;

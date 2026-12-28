@@ -550,6 +550,7 @@ function calcSyncChanges(oldRemoteState, currentLocalState, currentRemoteState) 
   foldersHolding,
   arraysEqual,
   bookmarkKey,
+  byKey,
   isTombstone,
   isFolder,
   getActive,
