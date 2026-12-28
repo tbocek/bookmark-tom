@@ -359,7 +359,7 @@ Firefox can show a change in the bookmarks up to two milliseconds before it repo
 
 A path cannot name a folder without a name, so such folders are not synced, nor is anything inside them. Moving a bookmark into one removes it from the sync (and from your other machines); moving it out adds it again.
 
-When another machine renames or moves a folder, the sync renames or moves it here as a whole, with its separators and folders without a name. It takes the new folder for the old one if the old one holds a bookmark and everything the sync knows in it is at the same place in the new one, apart from bookmarks that were deleted or moved to a folder that is here already. Otherwise (a folder in it was renamed or deleted as well, say) it moves the bookmarks one by one into a new folder, and the old one goes with its separators, as below.
+When another machine renames or moves a folder, the sync renames or moves it here as a whole, with its separators and folders without a name. It takes the new folder for the old one if there was none of that name, the old one holds a bookmark, and everything the sync knows in it is at the same place in the new one, apart from bookmarks that were deleted or moved to a folder that is here already. Otherwise (a folder in it was renamed or deleted as well, or another folder now has its old name, say) it moves the bookmarks one by one into a new folder, and the old one goes with its separators, as below.
 
 When another machine deletes a folder, the sync first deletes what it knows inside and moves out what went elsewhere, then the folder, with any separators and empty folders left in it, only if no bookmark is left in it. A folder that still holds bookmarks in a folder without a name, or bookmarks put there while the sync ran, is kept, and comes back on the other machines.
 
@@ -367,13 +367,14 @@ Separators are not synced either: they all look alike, so the sync cannot tell o
 
 ### Known Limits
 
-Firefox gives an extension no way to remove a bookmark only if it has not changed. The extension looks at the bookmark and then removes it, and a change you make in between (about a millisecond) goes unseen. Firefox also reports a change up to two milliseconds after it shows in the bookmarks. In three places a change of yours in exactly that moment is lost:
+Firefox gives an extension no way to remove a bookmark only if it has not changed. The extension looks at the bookmark and then removes it, and a change you make in between (about a millisecond) goes unseen. Firefox also reports a change up to two milliseconds after it shows in the bookmarks. In four places a change of yours in exactly that moment is lost:
 
 - **A bookmark the sync removes** because another machine deleted it or changed its url. Move it in that moment, and it is deleted in its new folder. Rename it or change its url in that moment, and the bookmark you just edited is deleted.
 - **Two identical bookmarks in one folder**, which the extension merges into one. Change one of the two or move one away in that moment, and a bookmark that is no longer a copy is removed. Of two folders with the same name, the contents of one move into the other first: rename it while they move, and it keeps its new name but not all of its contents.
 - **An empty folder the sync removes** because another machine deleted it. Rename it or put an empty folder into it in that moment, and it is gone. A folder that holds a bookmark is safe: Firefox refuses to remove it.
+- **A bookmark or folder the sync renames** because another machine renamed it. Rename it in that moment, and the other machine's title replaces yours.
 
-Each needs a change to the very bookmark or folder the extension is about to remove, within a few milliseconds.
+Each needs a change to the very bookmark or folder the extension is about to remove or rename, within a few milliseconds.
 
 Other limits, described where they belong:
 

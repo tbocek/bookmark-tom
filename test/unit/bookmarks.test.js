@@ -288,6 +288,25 @@ describe("Bookmarks Module", () => {
       expect(bookmarkIdsAt("http://x.com", "X", [TB, "News"])).to.be.empty;
     });
 
+    it("keeps what the user changed before Firefox answered the sync's change", async () => {
+      const inBetween = (call, ...events) =>
+        browser.bookmarks[call].callsFake(async () => {
+          for (const [type, id, info] of events) recordBookmarkEvent(type, id, info);
+        });
+      inBetween(
+        "move",
+        ["moved", "x2", { parentId: "news", oldParentId: "toolbar_____", index: 0 }],
+        ["moved", "x2", { parentId: "toolbar_____", oldParentId: "news", index: 0 }],
+      );
+      inBetween("update", ["changed", "x3", { title: "Theirs" }], ["changed", "x3", { title: "Mine" }]);
+
+      await ownBookmarks.move("x2", { parentId: "news" });
+      await ownBookmarks.rename("x3", "Theirs");
+
+      expect(bookmarkIdsAt("http://x.com", "X", [TB])).to.deep.equal(["x2"]);
+      expect(bookmarkIdsAt("http://x.com", "Mine", [TB])).to.deep.equal(["x3"]);
+    });
+
     it("follows the user's changes: renamed, new and removed bookmarks and folders", () => {
       // Looked up once before, so that the changes below update what was built
       expect(folderIdAt([TB, "News"])).to.equal("news");
@@ -785,6 +804,23 @@ describe("Bookmarks Module", () => {
         expect(fake.titles(TB, "Other")).to.deep.equal(["o", "z"]);
         expect(fake.idAt(...G)).to.equal(ids.F);
         expect(done.deletions).to.have.deep.members(contents([TB, "F"], 1));
+        expect(done.insertions).to.have.deep.members(after);
+      });
+
+      it("renamed, after another folder that moved into it", async () => {
+        const G = [TB, "G"];
+        const other = [folder("Other", 2), site("o", 0, [TB, "Other"])];
+        const after = [...contents(G, 1), folder("Other", 3, G), site("o", 0, [...G, "Other"])];
+        const before = [...other, ...contents([TB, "F"], 1)];
+        const otherId = fake.idAt(TB, "Other");
+
+        expect(await applyDone(before, after, [site("a", 0), ...after])).to.be.empty;
+
+        expect(fake.titles(...G)).to.deep.equal(["x", "—", "S", "", "z", "Other"]);
+        expect(fake.idAt(...G)).to.equal(ids.F);
+        expect(fake.idAt(...G, "Other")).to.equal(otherId);
+        expect(calls(), "create, remove, move, update").to.deep.equal([0, 0, 1, 1]);
+        expect(done.deletions).to.have.deep.members(before);
         expect(done.insertions).to.have.deep.members(after);
       });
 

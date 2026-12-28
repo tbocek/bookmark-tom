@@ -91,10 +91,17 @@ async function ownChange(expected, change) {
   }
 }
 
+/** Is the event of a change the sync made to `id` still to come? */
+function isEventDue(type, id) {
+  return ownEvents.some((expected) => expected.type === type && expected.id === id);
+}
+
 /**
  * The bookmarks API for changes the sync makes (see takeOwnEvent). Each
  * change is in the id map once the call returns: the event usually put it
- * there already, and the lookups of the next change depend on it.
+ * there already, and the lookups of the next change depend on it. Once the
+ * event came, the map stays as it is: the user may have moved or renamed the
+ * bookmark again since.
  */
 const ownBookmarks = {
   async create(props) {
@@ -114,8 +121,8 @@ const ownBookmarks = {
     const node = await ownChange([{ type: "moved", id }], () =>
       browser.bookmarks.move(id, destination),
     );
-    const entry = idMap[id];
-    if (entry && destination.parentId && entry.parentId !== destination.parentId) {
+    const { parentId } = destination;
+    if (isEventDue("moved", id) && parentId && idMap[id]?.parentId !== parentId) {
       updateIdMap(idMap, "moved", id, destination);
     }
     return node;
@@ -125,7 +132,7 @@ const ownBookmarks = {
     await ownChange([{ type: "changed", id, title }], () =>
       browser.bookmarks.update(id, { title }),
     );
-    if (idMap[id]) updateIdMap(idMap, "changed", id, { title });
+    if (isEventDue("changed", id)) updateIdMap(idMap, "changed", id, { title });
   },
   async remove(id) {
     await ownChange([{ type: "removed", id }], () => browser.bookmarks.remove(id));
@@ -736,6 +743,7 @@ async function moveFolders(deletions, insertions, { interrupted, add, made }) {
   const folders = deletions
     .filter((del) => isFolder(del) && del.path.length > 0)
     .sort((a, b) => a.path.length - b.path.length);
+  const waited = new Set();
 
   for (const from of folders) {
     if (interrupted()) return;
@@ -760,11 +768,18 @@ async function moveFolders(deletions, insertions, { interrupted, add, made }) {
     );
     if (!to) continue;
 
-    // The new folders it goes into, recorded like any other insertion
-    const parents = to.path.map((title, i) =>
-      wanted.get(bookmarkKey({ title, path: to.path.slice(0, i) })),
-    );
-    await add(parents.filter((parent) => parent && !isHere(parent)));
+    // The new folders it goes into. One may be a folder that was renamed and
+    // whose turn is still to come: this one waits until the others are done.
+    const parents = to.path
+      .map((title, i) => wanted.get(bookmarkKey({ title, path: to.path.slice(0, i) })))
+      .filter((parent) => parent && !isHere(parent));
+    if (parents.length > 0 && !waited.has(from)) {
+      waited.add(from);
+      folders.push(from);
+      continue;
+    }
+    // Recorded like any other insertion
+    await add(parents);
     if (interrupted()) return;
 
     // Looked up now: the move changes the paths in the id map
