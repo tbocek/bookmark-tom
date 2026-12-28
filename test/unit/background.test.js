@@ -3152,6 +3152,65 @@ describe("Background Module", () => {
         }
       });
 
+      describe("a sync that could not finish", () => {
+        let clock;
+        beforeEach(() => {
+          fakeBookmarks({ toolbar_____: [{ title: "X", url: "https://X.ex/" }] }).install(browser.bookmarks);
+          browser.storage.sync.get.resolves({ webdavUrl: config.url });
+          clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        });
+        afterEach(() => clock.restore());
+        /** Let the syncs that are due run; how many times they asked WebDAV. */
+        const requests = async (seconds) => {
+          const before = global.fetch.callCount;
+          for (let i = 0; i < seconds; i++) {
+            clock.tick(1000);
+            for (let j = 0; j < 5; j++) await new Promise((resolve) => setImmediate(resolve));
+            await runExclusive(() => {});
+          }
+          return global.fetch.callCount - before;
+        };
+
+        it("runs again soon when another machine wrote, but not for ever", async () => {
+          await loadIdMap();
+          await syncAllBookmarks(config, true);
+          let n = 0;
+          // Another machine writes before every single request
+          onRequest = () => (file = [site(`R${++n}`, 0)]);
+          for (let round = 0; round < 2; round++) {
+            await syncAllBookmarks(config, true);
+            expect(await requests(20), "3 more syncs, each reads twice").to.equal(6);
+            expect(store.syncFailed, "not a failure").to.be.false;
+            await syncAllBookmarks(config, true);
+            expect(await requests(20), "then the timer goes on").to.equal(0);
+
+            const busy = onRequest;
+            onRequest = () => {};
+            await syncAllBookmarks(config, true);
+            expect(store.message).to.include("Last sync");
+            onRequest = busy;
+          }
+        });
+
+        it("runs again when the network is back, only if it failed", async () => {
+          const online = global.window.addEventListener.getCalls().findLast((c) => c.args[0] === "online").args[1];
+          await syncAllBookmarks(config, true);
+          await online();
+          expect(await requests(5), "the last sync was fine").to.equal(0);
+
+          onRequest = () => {
+            throw new TypeError("NetworkError when attempting to fetch resource.");
+          };
+          await syncAllBookmarks(config, true);
+          expect(store.syncFailed).to.be.true;
+          onRequest = () => {};
+          // The network comes and goes
+          for (let i = 0; i < 3; i++) await online();
+          expect(await requests(5), "one sync").to.equal(1);
+          expect(store.syncFailed).to.be.false;
+        });
+      });
+
       it("Cancel on a page restored after a restart closes that tab", async () => {
         await onMessage({ command: "cancel" }, {});
         browser.tabs.get.withArgs(9).resolves({ id: 9, url: PAGE });

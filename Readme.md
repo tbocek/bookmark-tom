@@ -6,7 +6,7 @@
 
 **How**: Plain JavaScript with HTML/CSS, no build step and no runtime dependencies.
 
-**Limitations**: Bookmark ids differ between browsers, so the sync identifies a bookmark by its title, url and folder. A bookmark with a new title, url or folder is seen as removed and added again. Separators and folders without a name are not synced.
+**Limitations**: Bookmark ids differ between browsers, so the sync identifies a bookmark by its title, url and folder. A bookmark with a new title, url or folder is seen as removed and added again. On the other machines a new title or folder still changes the bookmark in place, so it keeps its tags, keyword and date added there; one with a new url does not. Separators and folders without a name are not synced.
 
 [![Tom's Bookmark Saver](https://img.youtube.com/vi/Cs-66kEOFVY/0.jpg)](https://www.youtube.com/watch?v=Cs-66kEOFVY "Tom's Bookmark Saver")
 
@@ -325,7 +325,7 @@ Machine A, B, C all start with same bookmarks
      then F stays with that content
 ```
 
-Two machines that sync at the same time do not overwrite each other. Before it writes, a sync reads the file again; if another machine wrote since the sync read it, it writes nothing and merges again against the new file. That leaves the moment between this check and the write. It is closed on servers that give the file a strong ETag and honor If-Match (Apache mod_dav, except for one second after a write; Nextcloud): there the write goes through only if the file is still the version read. On other servers (no ETag, a weak one, or If-Match ignored, as nginx does; a proxy that compresses the answers also makes the ETag weak) a write of another machine in that moment is overwritten, and what it deleted can come back. A server that refuses such writes although the file did not change gets the write without the condition.
+Two machines that sync at the same time do not overwrite each other. Before it writes, a sync reads the file again; if another machine wrote since the sync read it, it writes nothing and merges again against the new file a second later (up to three times in a row, then at the next sync). That leaves the moment between this check and the write. It is closed on servers that give the file a strong ETag and honor If-Match (Apache mod_dav, except for one second after a write; Nextcloud): there the write goes through only if the file is still the version read. On other servers (no ETag, a weak one, or If-Match ignored, as nginx does; a proxy that compresses the answers also makes the ETag weak) a write of another machine in that moment is overwritten, and what it deleted can come back. A server that refuses such writes although the file did not change gets the write without the condition.
 
 A sync that only changes this browser writes nothing to WebDAV. A write the server stored but whose answer got lost (a timeout, a dropped connection) counts as written once a new read shows it on WebDAV. If that read fails too, or another machine wrote in between, the machine remembers what it sent, and its next sync takes from it what WebDAV shows: what the write added and WebDAV has counts as synced, so a bookmark you remove in between stays removed, and what it removed and WebDAV no longer has counts as removed. The rest is pushed once more. WebDAV does not show everything (see Known Limits).
 
@@ -367,7 +367,7 @@ Separators are not synced either: they all look alike, so the sync cannot tell o
 
 Firefox gives an extension no way to remove a bookmark only if it has not changed. The extension looks at the bookmark and then removes it, and a change you make in between (about a millisecond) goes unseen. Firefox also reports a change up to two milliseconds after it shows in the bookmarks. In three places a change of yours in exactly that moment is lost:
 
-- **A bookmark the sync removes** because another machine deleted, renamed or moved it. Move it in that moment, and it is deleted in its new folder. Rename it or change its url in that moment, and the bookmark you just edited is deleted.
+- **A bookmark the sync removes** because another machine deleted it or changed its url. Move it in that moment, and it is deleted in its new folder. Rename it or change its url in that moment, and the bookmark you just edited is deleted.
 - **Two identical bookmarks in one folder**, which the extension merges into one. Change one of the two or move one away in that moment, and a bookmark that is no longer a copy is removed. Of two folders with the same name, the contents of one move into the other first: rename it while they move, and it keeps its new name but not all of its contents.
 - **An empty folder the sync removes** because another machine deleted it. Rename it or put an empty folder into it in that moment, and it is gone. A folder that holds a bookmark is safe: Firefox refuses to remove it.
 
@@ -394,6 +394,7 @@ Other limits, described where they belong:
 ### Event-Driven Sync
 - A bookmark change in this browser starts a sync one second later. Further changes within that second restart the wait.
 - Saving the settings in the options starts a sync, and so does the start of Firefox.
+- If the last sync failed, Firefox coming back online starts one.
 
 Only "Sync now" opens the confirmation page right away. When any other sync needs confirmation, a notification asks first, so that bookmarking a page does not pull you to another tab; none comes while the confirmation page is open. It is shown once: later syncs leave it alone until you click or close it, and a click then shows the changes of the latest sync. If you missed it, the "?" on the toolbar button reminds you, and "Sync now" shows the changes. Proceed applies exactly the changes the page shows: if a newer sync replaced them meanwhile, the page reloads with the new ones. A sync that finds nothing left to do closes a page that still shows older changes.
 

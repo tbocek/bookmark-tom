@@ -38,6 +38,7 @@ function normalizeUrl(url) {
 
 function isOwnEvent(expected, type, id, info) {
   if (expected.type !== type) return false;
+  if (type === "changed") return expected.id === id && expected.title === info.title;
   if (expected.id !== undefined) return expected.id === id;
   // A new bookmark has no id until the call returns
   return (
@@ -66,8 +67,9 @@ function takeOwnEvent(type, id, info) {
 /**
  * Make a change to the bookmarks and register the events it causes as the
  * sync's own.
- * @param {Array<Object>} expected - One entry per event: { type, id } or, for
- *   a new bookmark, { type: "created", parentId, title, url }
+ * @param {Array<Object>} expected - One entry per event: { type, id }, with
+ *   the new title for "changed", or, for a new bookmark,
+ *   { type: "created", parentId, title, url }
  * @param {Function} change - Calls the bookmarks API
  */
 async function ownChange(expected, change) {
@@ -116,6 +118,13 @@ const ownBookmarks = {
       updateIdMap(idMap, "moved", id, destination);
     }
     return node;
+  },
+  /** Only to another title: without a change Firefox sends no event. */
+  async rename(id, title) {
+    await ownChange([{ type: "changed", id, title }], () =>
+      browser.bookmarks.update(id, { title }),
+    );
+    if (idMap[id]) updateIdMap(idMap, "changed", id, { title });
   },
   async remove(id) {
     await ownChange([{ type: "removed", id }], () => browser.bookmarks.remove(id));
@@ -637,33 +646,33 @@ async function ensureLocalBookmark(item) {
 }
 
 /**
- * Pair deletions and insertions that are the same bookmark (same title and
- * url) at another path: the sync reports a move as delete + insert, but
- * applying it as a real move keeps the bookmark's id, date added and tags.
- * Folders are never paired - without a url there is no proof two folders are
- * the same one.
+ * Pair deletions and insertions of the same url: the sync reports a move or a
+ * new title as delete + insert, but moving or renaming the bookmark keeps its
+ * id, date added, tags and keyword (Firefox drops those with the last bookmark
+ * of a url). Of several, the one with the same title goes first (a move), then
+ * the one in the same folder (a new title), then any (both). Folders are
+ * never paired - without a url there is no proof two folders are the same one.
  *
  * @returns {{ moves: Array<{from: Object, to: Object}>, deletions: Array, insertions: Array }}
  */
 function pairMoves(deletions, insertions) {
   const remainingDeletions = [...deletions];
-  const remainingInsertions = [];
+  let remainingInsertions = [...insertions];
   const moves = [];
 
-  for (const ins of insertions) {
-    const at = ins.url
-      ? remainingDeletions.findIndex(
-          (del) =>
-            del.url === ins.url &&
-            del.title === ins.title &&
-            !arraysEqual(del.path, ins.path),
-        )
-      : -1;
-    if (at === -1) {
-      remainingInsertions.push(ins);
-    } else {
+  for (const same of [
+    (del, ins) => del.title === ins.title,
+    (del, ins) => arraysEqual(del.path, ins.path),
+    () => true,
+  ]) {
+    remainingInsertions = remainingInsertions.filter((ins) => {
+      const at = remainingDeletions.findIndex(
+        (del) => ins.url && del.url === ins.url && same(del, ins),
+      );
+      if (at === -1) return true;
       moves.push({ from: remainingDeletions.splice(at, 1)[0], to: ins });
-    }
+      return false;
+    });
   }
 
   return {
@@ -674,8 +683,9 @@ function pairMoves(deletions, insertions) {
 }
 
 /**
- * Move a bookmark from `move.from` to `move.to` (path and index). Copies are
- * one bookmark to the sync: the first moves, the others go as with a deletion.
+ * Move a bookmark from `move.from` to `move.to` (title, path and index).
+ * Copies are one bookmark to the sync: the first moves, the others go as with
+ * a deletion.
  * @returns {Promise<boolean>} false if the bookmark could not be found
  */
 async function moveBookmark(move) {
@@ -683,6 +693,7 @@ async function moveBookmark(move) {
   if (!id) return false;
 
   await removeCopies(copies);
+  if (move.to.title !== move.from.title) await ownBookmarks.rename(id, move.to.title);
   const parentId = await ensureFolder(move.to.path);
   const index = await firefoxIndex(parentId, move.to.index, id);
   if (index !== null) {
@@ -693,8 +704,7 @@ async function moveBookmark(move) {
 
 /**
  * Apply deletions and insertions to local bookmarks. A deletion and an
- * insertion of the same bookmark (title and url) at another path are applied
- * as one move.
+ * insertion of the same url are applied as one move (see pairMoves).
  *
  * Bookmarks are deleted first, then bookmarks and folders are added and
  * moved, and folders are deleted last: a bookmark moving out of a deleted

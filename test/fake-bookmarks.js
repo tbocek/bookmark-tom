@@ -122,6 +122,12 @@ export function fakeBookmarks(content = {}) {
       node.parentId = parentId;
       return view(node, false);
     },
+    update: async (id, changes) => {
+      refuse("update", [id, changes]);
+      const node = nodeOf(id);
+      Object.assign(node, changes);
+      return view(node, false);
+    },
     remove: async (id) => {
       refuse("remove", [id]);
       const node = nodeOf(id);

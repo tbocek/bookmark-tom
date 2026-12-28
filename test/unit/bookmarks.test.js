@@ -652,6 +652,49 @@ describe("Bookmarks Module", () => {
       expect(fake.titles(TB, "G")).to.deep.equal(["x", "y"]);
     });
 
+    it("a renamed bookmark is renamed, not deleted and added: it keeps its tags", async () => {
+      const fake = fakeBookmarks({
+        toolbar_____: [
+          { title: "a", url: "https://a.ex/" },
+          { title: "x", url: "https://x.ex/" },
+          { title: "x2", url: "https://x.ex/" },
+          { title: "F", children: [] },
+        ],
+      }).install(browser.bookmarks);
+      const ids = [fake.idAt(TB, "x"), fake.idAt(TB, "x2")];
+      const named = (title, index, path) => ({ ...site("x", index, path), title });
+      browser.bookmarks.create.resetHistory();
+      browser.bookmarks.remove.resetHistory();
+
+      const failures = await apply(
+        [named("x", 1), named("x2", 2)],
+        [named("y", 1), named("", 0, [TB, "F"])],
+        [site("a", 0), named("y", 1), folder("F", 2), named("", 0, [TB, "F"])],
+      );
+
+      expect(failures).to.be.empty;
+      expect(fake.titles(TB)).to.deep.equal(["a", "y", "F"]);
+      expect([fake.idAt(TB, "y"), fake.idAt(TB, "F", "")], "the same bookmarks").to.deep.equal(ids);
+      expect(browser.bookmarks.create.called).to.be.false;
+      expect(browser.bookmarks.remove.called).to.be.false;
+      expect(bookmarkIdsAt("https://x.ex/", "y", [TB]), "in the id map").to.deep.equal([ids[0]]);
+      expect(takeOwnEvent("changed", ids[0], { title: "mine" }), "the user's").to.be.false;
+      expect(takeOwnEvent("changed", ids[0], { title: "y" })).to.be.true;
+    });
+
+    it("a rename Firefox refuses is reported and not taken as made", async () => {
+      const fake = fakeBookmarks({ toolbar_____: [{ title: "x", url: "https://x.ex/" }] })
+        .refuse("update", () => true)
+        .install(browser.bookmarks);
+      const done = { deletions: [], insertions: [] };
+
+      const failures = await modifyLocalBookmarks([site("x", 0)], [{ ...site("x", 0), title: "y" }], { done });
+
+      expect(failures).to.have.lengthOf(1);
+      expect(done).to.deep.equal({ deletions: [], insertions: [] });
+      expect(fake.titles(TB)).to.deep.equal(["x"]);
+    });
+
     it("reports the folders it removed or found gone as made, not one it kept", async () => {
       fakeBookmarks({
         toolbar_____: [
@@ -889,17 +932,27 @@ describe("Bookmarks Module", () => {
       expect(result.deletions).to.have.lengthOf(1);
     });
 
-    it("does not pair a different title, a different url or a folder", () => {
-      const renamed = { ...x("Dev"), title: "Y" };
+    it("does not pair a different url or a folder", () => {
       const otherUrl = { ...x("Dev"), url: "http://other.com" };
       const folder = (parent) => ({ title: "F", path: ["Toolbar", parent], index: 0 });
-      const result = pairMoves(
-        [x("Inbox"), x("Inbox"), folder("A")],
-        [renamed, otherUrl, folder("B")],
-      );
+      const result = pairMoves([x("Inbox"), folder("A")], [otherUrl, folder("B")]);
       expect(result.moves).to.be.empty;
-      expect(result.deletions).to.have.lengthOf(3);
-      expect(result.insertions).to.have.lengthOf(3);
+      expect(result.deletions).to.have.lengthOf(2);
+      expect(result.insertions).to.have.lengthOf(2);
+    });
+
+    it("pairs the same title first, then the same folder, then any with the url", () => {
+      const t = (title, folder) => ({ ...x(folder), title });
+      const { moves, deletions, insertions } = pairMoves(
+        [t("one", "A"), t("two", "A"), t("three", "B")],
+        [t("new", "C"), t("one renamed", "A"), t("two", "D")],
+      );
+      expect(moves.map(({ from, to }) => `${from.title} -> ${to.title}`)).to.deep.equal([
+        "two -> two",
+        "one -> one renamed",
+        "three -> new",
+      ]);
+      expect([...deletions, ...insertions]).to.be.empty;
     });
   });
 

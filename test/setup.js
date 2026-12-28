@@ -12,6 +12,7 @@ global.browser = {
     remove: sinon.stub(),
     create: sinon.stub(),
     move: sinon.stub(),
+    update: sinon.stub(),
     onChanged: {
       addListener: sinon.stub(),
     },
@@ -68,6 +69,8 @@ global.browser = {
     clear: sinon.stub().resolves(),
   },
 };
+
+global.window = { addEventListener: sinon.stub() };
 
 // webdav.js uses Node's own Headers and btoa
 global.fetch = sinon.stub();

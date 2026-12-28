@@ -15,6 +15,10 @@ const MASS_CHANGE = 10;
 // change on the other machines.
 let localEventCount = 0;
 let pendingLocalEvents = 0;
+// Syncs in a row that another machine's write to WebDAV stopped. The first ones
+// are tried again right away; after that the timer does (syncAllBookmarks).
+let collisions = 0;
+const MAX_COLLISION_RETRIES = 3;
 // The tombstones of the waiting changes. Stored as they are as well: the
 // queue can be busy with a sync that waits for WebDAV, and Firefox may be
 // closed meanwhile. The next start records the ones it finds (recordWaiting).
@@ -458,7 +462,7 @@ async function setSyncStatus(
 /**
  * Show that a sync wrote nothing because this browser or another machine
  * changed something in the meantime. Not a failure: the next sync merges
- * against the new state (a local change schedules one by itself).
+ * against the new state.
  */
 async function reportChangedDuringSync(error) {
   const where = error.localChanged ? "Bookmarks" : "WebDAV";
@@ -484,10 +488,15 @@ async function reportSyncFailure(error) {
 async function syncAllBookmarks(config, inBackground) {
   try {
     await syncAllBookmarksOnce(config, inBackground);
+    collisions = 0;
     return { success: true };
   } catch (error) {
     if (isStaleSyncError(error)) {
       await reportChangedDuringSync(error);
+      // A change here has scheduled the next sync already
+      if (error.remoteChanged && ++collisions <= MAX_COLLISION_RETRIES) {
+        debounceBookmarkSync();
+      }
       return { success: true };
     }
     console.error("Sync failed:", error);
@@ -1170,8 +1179,9 @@ async function queueSync(inBackground) {
 }
 
 /**
- * Sync a second after the last bookmark change. In the background: a
- * confirmation tab must not pull the user away from the page they bookmark.
+ * Sync a second after the last bookmark change, or whatever else calls for a
+ * sync soon. In the background: a confirmation tab must not pull the user away
+ * from the page they bookmark.
  */
 function debounceBookmarkSync() {
   clearTimeout(debounceTimer);
@@ -1272,6 +1282,14 @@ if (typeof module === "undefined") {
     if (area !== "sync") return;
     startTimerSync().catch((error) => console.error(error));
     queueSync(true);
+  });
+
+  // The network is back: a sync that failed need not wait for the timer. Only
+  // then: the network may come and go often, and be back before the server can
+  // be reached (a VPN), which would report failures nobody has to act on.
+  window.addEventListener("online", async () => {
+    const { syncFailed } = await browser.storage.local.get(["syncFailed"]);
+    if (syncFailed) debounceBookmarkSync();
   });
 
   // What the pages ask for: { command, ... }. Each answers with its result.
